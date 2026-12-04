@@ -120,7 +120,7 @@ class ImuReader:
         warned = False
         while self._running:
             try:
-                sock = socket.create_connection((self.host, self.port), timeout=2.0)
+                sock = socket.create_connection((self.host, self.port), timeout=10.0)
             except OSError as e:
                 if not warned:
                     print(f"Sensor: cannot reach {self.host}:{self.port} ({e}). Retrying in the background...")
@@ -128,11 +128,17 @@ class ImuReader:
                 time.sleep(1.0)
                 continue
             warned = False
-            sock.settimeout(max(C.IMU_TIMEOUT_S, 1.0) * 2)
+            # WiFi often stalls for 1-3 s while the link itself is fine. Dropping the socket on such a
+            # short gap only makes things worse (reconnect + the ESP32 may still be serving the old
+            # client), so wait much longer before giving up. `connected` still shows NO SENSOR meanwhile.
+            sock.settimeout(getattr(C, "IMU_TCP_IDLE_S", 10.0))
             self._sock = sock
-            self._bias, self._calib = None, []
-            print(f"Sensor: TCP connected to {self.host}:{self.port}. "
-                  f"Keep the car still for {C.IMU_CALIBRATE_S:g} s (calibrating)...")
+            self._calib = []    # keep a finished calibration: the sensor offset does not change on reconnect
+            if self._bias is None:
+                print(f"Sensor: TCP connected to {self.host}:{self.port}. "
+                      f"Keep the car still for {C.IMU_CALIBRATE_S:g} s (calibrating)...")
+            else:
+                print(f"Sensor: TCP reconnected to {self.host}:{self.port} (keeping the calibration).")
             pending = b""
             try:
                 while self._running:
