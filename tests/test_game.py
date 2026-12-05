@@ -226,6 +226,20 @@ def test_views_render_in_every_state():
     assert dashboard.render_data(kin_cam, None, False, (1920, 1080), None, game=g, now=60.0).shape == (1080, 1920, 3)
 
 
+def test_threshold_box_reads_config():
+    table, notes = dashboard.threshold_rows()
+    assert table[0] == (NORMAL, "20", "40", "-") and [r[0] for r in table] == [NORMAL, MEDIUM, HARD]
+    assert dict(notes) == {"Brake capped at": "200", "Turning above": "25 deg/s", "Min. duration": "0.3 s",
+                           "Live deadband": "5"}
+    saved = C.BRAKE_HARD_MIN, C.CORNER_MEDIUM_MIN
+    C.BRAKE_HARD_MIN, C.CORNER_MEDIUM_MIN = 160, 55.5
+    try:
+        table, _ = dashboard.threshold_rows()
+        assert table[2][2] == "160" and table[1][3] == "55.5"
+    finally:
+        C.BRAKE_HARD_MIN, C.CORNER_MEDIUM_MIN = saved
+
+
 def test_preview_writes_data_preview():
     with tempfile.TemporaryDirectory() as d:
         img = dashboard.write_previews(d, docs=False)

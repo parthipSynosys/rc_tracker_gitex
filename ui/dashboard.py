@@ -27,7 +27,7 @@ from datetime import datetime
 import game as G
 import score as S
 from track import game_points
-from events import CORNER, LEFT, PAUSE_DISCONNECTED, is_stationary, log_rows
+from events import CORNER, HARD, LEFT, MEDIUM, NORMAL, PAUSE_DISCONNECTED, is_stationary, log_rows
 from kinematics import ACCELERATING, BRAKING, CRUISING, IMU, LEFT, RIGHT, STRAIGHT
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -515,6 +515,25 @@ _logo_cache = {}
 LOGO_SRC_H = 400
 
 
+def _num(v):
+    """20.0 -> '20', 0.3 -> '0.3'."""
+    return f"{v:.0f}" if float(v).is_integer() else f"{v:g}"
+
+
+def threshold_rows():
+    """THRESHOLDS box content, read from config.py. Returns (table, notes):
+    table = [(level, accel, brake, corner)] for NORMAL / MEDIUM / HARD ('-' = no such level),
+    notes = [(label, value text)]."""
+    table = [(NORMAL, _num(C.ACCEL_NORMAL_MIN), _num(C.BRAKE_NORMAL_MIN), "-"),
+             (MEDIUM, _num(C.ACCEL_MEDIUM_MIN), _num(C.BRAKE_MEDIUM_MIN), _num(C.CORNER_MEDIUM_MIN)),
+             (HARD, _num(C.ACCEL_HARD_MIN), _num(C.BRAKE_HARD_MIN), _num(C.CORNER_HARD_MIN))]
+    notes = [("Brake capped at", _num(C.BRAKE_PEAK_MAX)),
+             ("Turning above", f"{_num(C.TURN_THRESHOLD_DPS)} deg/s"),
+             ("Min. duration", f"{_num(C.EVENT_MIN_DURATION_S)} s"),
+             ("Live deadband", _num(C.LIVE_DEADBAND_CM_S2))]
+    return table, notes
+
+
 def _load_logo():
     """Locator logo cropped to its drawing, BGRA, LOGO_SRC_H px high. The PNG is huge (12915 x 8000), so the
     small copy is kept in LOGO_CACHE (remade when the PNG is newer). None if the file is missing."""
@@ -830,7 +849,7 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
 
     # ---- row 3: this game's event log, newest first; DOWNLOAD CSV top right
     r3 = 600
-    lx0, lx1 = 40, 1340
+    lx0, lx1 = 40, 940
     card(lx0, r3, lx1 - lx0, 460)
     title = "EVENT LOG  -  this game"
     T(title, 70, r3 + 45, 0.7, DIM)
@@ -850,8 +869,8 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
         T(txt, dx0 - 20, r3 + 45, min(0.62, 0.62 * room / tw(txt, 0.62, 2)), THM["bad"], 2, "r")
     else:
         T("newest first", dx0 - 20, r3 + 45, 0.55, DIM, 1, "r")
-    cx_time, cx_event, cx_level, cx_peak, cx_dur = 70, 300, 740, 960, 1130
-    for x, lab in ((cx_time, "TIME"), (cx_event, "EVENT"), (cx_level, "LEVEL"), (cx_peak, "PEAK  (cm/s2)"),
+    cx_time, cx_event, cx_level, cx_peak, cx_dur = 70, 225, 545, 690, 815
+    for x, lab in ((cx_time, "TIME"), (cx_event, "EVENT"), (cx_level, "LEVEL"), (cx_peak, "PEAK"),
                    (cx_dur, "DURATION")):
         T(lab, x, r3 + 90, 0.55, DIM)
     hline(lx0 + 20, lx1 - 20, r3 + 106)
@@ -889,8 +908,30 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
         T(f"{r.peak:.0f}", cx_peak, y, 0.7, txt_col, 2)
         T(f"{r.duration:.1f} s" + ("..." if r.ongoing else ""), cx_dur, y, 0.7, txt_col, bold)
 
+    # ---- row 3 middle: THRESHOLDS (read-only, from config.py)
+    tx0, tx1 = 960, 1290
+    card(tx0, r3, tx1 - tx0, 460)
+    T("THRESHOLDS", tx0 + 25, r3 + 45, 0.7, DIM)
+    T("level starts at (cm/s2)", tx0 + 25, r3 + 78, 0.5, DIM)
+    table, notes = threshold_rows()
+    cols = ((tx0 + 150, "ACCEL", acc_col), (tx0 + 222, "BRAKE", brk_col), (tx0 + 305, "CORNER", cor_col))
+    for x, lab, col in cols:
+        T(lab, x, r3 + 122, 0.46, col, 2, "r")
+    hline(tx0 + 20, tx1 - 20, r3 + 136)
+    for i, (lv, *vals) in enumerate(table):
+        y = r3 + 176 + i * 42
+        dot(tx0 + 33, y - 8, 7, lvl_col[lv])
+        T(lv.capitalize(), tx0 + 48, y, 0.52, TEXT)
+        for (x, _, _), v in zip(cols, vals):
+            T(v, x, y, 0.62, DIM if v == "-" else TEXT, 2, "r")
+    hline(tx0 + 20, tx1 - 20, r3 + 290)
+    for i, (lab, v) in enumerate(notes):
+        y = r3 + 328 + i * 34
+        T(lab, tx0 + 25, y, 0.52, DIM)
+        T(v, tx1 - 25, y, 0.55, TEXT, 2, "r")
+
     # ---- row 3 right: SCORE out of 100 (live during the game, frozen after END GAME)
-    sx0, sx1 = 1360, 1880
+    sx0, sx1 = 1310, 1880
     card(sx0, r3, sx1 - sx0, 460)
     T("SCORE", sx0 + 25, r3 + 45, 0.7, DIM)
     sc = S.for_game(game, events, now)

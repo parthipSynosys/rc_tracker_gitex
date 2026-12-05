@@ -169,7 +169,7 @@ def test_no_events_button_disabled_and_nothing_written():
     det = run_with_events(1)
     dashboard.render_data(_sensor_kin(0.0), None, False, (1920, 1080), det)
     x, y, w, h = dashboard.DOWNLOAD_BTN
-    assert w > 0 and h > 0 and 1000 < x and x + w <= 1340 and 580 < y < 660   # top right of the EVENT LOG card
+    assert w > 0 and h > 0 and 600 < x and x + w <= 940 and 580 < y < 660   # top right of the EVENT LOG card
 
 
 def test_export_via_monitor_and_write_error():
