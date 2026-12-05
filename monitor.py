@@ -1,9 +1,10 @@
 """Main loop: python monitor.py
 
-Keys: r = reset stats | f = full screen <-> windows | v = switch view in full screen
-(camera -> dashboard -> map -> data) | m = map view in full screen | q / Esc = quit.
+Keys: r = reset stats | d = save the events since the reset as CSV (EVENT_EXPORT_DIR, default Downloads)
+| f = full screen <-> windows | v = switch view in full screen (camera -> dashboard -> map -> data)
+| m = map view in full screen | q / Esc = quit.
 Windows mode (config SEPARATE_DATA_WINDOW): Map, Data and Camera each get their own window.
-The RESET STATS button on the dashboard can also be clicked.
+The RESET STATS button on the dashboard and DOWNLOAD CSV on the data view's EVENT LOG can also be clicked.
 
 Motion sensor (ESP32 + MPU-6050, see README): position and speed come from the camera;
 accelerating / braking / turning come from the sensor only (config MOTION_SOURCE).
@@ -25,7 +26,7 @@ import numpy as np
 
 import config as C
 import dashboard
-from events import EventDetector, camera_turn, event_label, is_moving, is_stationary
+from events import EventDetector, camera_turn, event_label, export_csv, export_dir, is_moving, is_stationary
 from imu_reader import ImuReader, stamp
 from imu_state import ImuState
 from kinematics import Kinematics, IMU, STRAIGHT, marker_facing
@@ -58,6 +59,8 @@ class Monitor:
         self._last_print = 0.0
         self._disp = (1.0, 0, 0)       # (scale, x offset, y offset) of the dashboard on screen
         self._flash_until = 0.0        # reset button highlight
+        self._dl_flash_until = 0.0     # DOWNLOAD CSV button highlight
+        self._toast = None             # (text, ok, perf_counter() until) - DOWNLOAD CSV result in the data view
         self.fullscreen = C.FULLSCREEN
         self.view = C.START_VIEW if C.START_VIEW in VIEWS else "camera"
         self.imu_reader = ImuReader() if C.IMU_ENABLED else None
@@ -80,6 +83,25 @@ class Monitor:
         self._flash_until = time.perf_counter() + 0.3
         print("Stats reset.")
 
+    def export_events(self):
+        """DOWNLOAD CSV (button / key d): every event since the last reset -> EVENT_EXPORT_DIR, written
+        directly (no dialog). Shows the result as a toast and prints it. Returns True / False / None (no events)."""
+        now = time.perf_counter()
+        n = len(self.events.run_events)
+        if not n:   # button is disabled then; key d writes nothing either
+            msg, ok = "No events to save yet", None
+        else:
+            self._dl_flash_until = now + 0.3
+            try:
+                n, path = export_csv(self.events, export_dir())
+                msg, ok = f"Saved {n} event{'s' if n != 1 else ''} -> {path}", True
+            except Exception as e:   # e.g. folder not writable: report it, keep running
+                reason = getattr(e, "strerror", None) or str(e) or type(e).__name__
+                msg, ok = f"Save failed: {reason}", False
+        self._toast = (msg, ok, now + C.TOAST_S)
+        print(f"[{stamp()}] {msg}")
+        return ok
+
     def _on_mouse(self, event, x, y, flags, param):
         if event != cv2.EVENT_LBUTTONDOWN:
             return
@@ -90,6 +112,9 @@ class Monitor:
         bx, by, bw, bh = dashboard.RESET_BTN
         if bx <= px <= bx + bw and by <= py <= by + bh:
             self.reset()
+        bx, by, bw, bh = dashboard.DOWNLOAD_BTN   # (0, 0, 0, 0) = disabled / not on screen
+        if bw and bx <= px <= bx + bw and by <= py <= by + bh:
+            self.export_events()
 
     def _setup_windows(self):
         """(Re)create the windows for the current mode."""
@@ -164,7 +189,10 @@ class Monitor:
 
     def _display(self, frame, info):
         """The dashboard / map are drawn at the window's own size, so the map fills the screen."""
-        pressed = time.perf_counter() < self._flash_until
+        now = time.perf_counter()
+        pressed = now < self._flash_until
+        dl = now < self._dl_flash_until
+        toast = self._toast[:2] if self._toast and now < self._toast[2] else None
         dash = lambda win: dashboard.render(self.kin, self.track, info, self.trail, self.frame_size, pressed,
                                             self._win_size(win))
         if self.fullscreen:
@@ -176,7 +204,7 @@ class Monitor:
                 out = dash(FULL_WIN)
                 self._disp = (1.0, 0, 0)
             elif self.view == "data":
-                out = dashboard.render_data(self.kin, info, pressed, self._win_size(FULL_WIN), self.events)
+                out = dashboard.render_data(self.kin, info, pressed, self._win_size(FULL_WIN), self.events, dl, toast)
                 self._disp = (1.0, 0, 0)
             else:
                 out = dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
@@ -188,7 +216,7 @@ class Monitor:
                                                      self._win_size(MAP_WIN)))
             cv2.imshow(DATA_WIN, dashboard.render_data(self.kin, info, pressed,
                                                        self._win_size(DATA_WIN, (100, 100), (540, 621)),
-                                                       self.events))
+                                                       self.events, dl, toast))
             self._disp = (1.0, 0, 0)
         else:
             cv2.imshow(CAM_WIN, self._fit(CAM_WIN, frame)[0])
@@ -390,6 +418,8 @@ class Monitor:
                     break
                 elif k == ord("r"):
                     self.reset()
+                elif k == ord("d"):
+                    self.export_events()
                 elif k == ord("f"):
                     self.fullscreen = not self.fullscreen
                     self._setup_windows()

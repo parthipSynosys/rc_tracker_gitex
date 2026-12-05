@@ -14,7 +14,7 @@ import numpy as np
 import config as C
 import city_map
 import dubai_map
-from events import CORNER, LEFT, PAUSE_DISCONNECTED, log_rows
+from events import CORNER, LEFT, PAUSE_DISCONNECTED, is_stationary, log_rows
 from kinematics import ACCELERATING, BRAKING, CRUISING, IMU, LEFT, RIGHT, STRAIGHT
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -28,6 +28,7 @@ ROUTE = (255, 210, 90)
 
 PW, PH = 360, 414              # telemetry panel size at 1080p (scaled with the window)
 RESET_BTN = (0, 0, 0, 0)       # x, y, w, h in screen px - updated by render(), clicked in monitor.py
+DOWNLOAD_BTN = (0, 0, 0, 0)    # DOWNLOAD CSV on the EVENT LOG (window px, wide data view only; 0 = not clickable)
 
 _base_cache = {}
 _last_heading = -math.pi / 2   # car points up until it has moved
@@ -288,11 +289,17 @@ def _panel(kin, info, pressed):
         src, src_col = "sensor", (90, 210, 90)
     else:
         src, src_col = "no sensor", C.STATE_COLORS["NO SENSOR"]
-    side, a_txt = live_accel(kin.accel)
-    put(p, f"accel {a_txt} cm/s2  ({src})", (16, 120), 0.45, src_col)
+    sensor_gone = kin.source == IMU and not kin.sensor_ok
+    accel = None if sensor_gone or (kin.source != IMU and not seen) else kin.accel
+    side = live_accel(accel)[0]
+    lab, lab_col, val = live_label(accel, not is_stationary(kin, kin.imu if kin.sensor_ok else None))
+    lab = f"{lab} cm/s2" if val else lab            # braking: the word only
+    put(p, lab, (16, 120), 0.45, lab_col, 1 if lab_col == DIM else 2)
+    (lw, _), _ = cv2.getTextSize(lab, FONT, 0.45, 2)
+    put(p, f"({src})", (26 + lw, 120), 0.45, src_col)
     bx, by, bw, bh = 16, 127, PW - 32, 10
     cv2.rectangle(p, (bx, by), (bx + bw, by + bh), (45, 45, 45), -1)
-    frac = max(-1.0, min(1.0, kin.accel / C.ACCEL_BAR_MAX)) if side else 0.0  # deadband: empty bar
+    frac = max(-1.0, min(1.0, accel / C.ACCEL_BAR_MAX)) if side else 0.0  # deadband: empty bar
     mid = bx + bw // 2
     if frac >= 0:
         cv2.rectangle(p, (mid, by), (mid + int(frac * bw / 2), by + bh), (0, 200, 0), -1)
@@ -347,11 +354,12 @@ def _sensor_section(p, kin, y0):
     put(p, "SENSOR (MPU-6050)", (16, y0 + 17), 0.4, ok_col if imu else bad_col, 1)
     put(p, "est. = estimate" if imu else "NOT CONNECTED", (PW - 16, y0 + 17), 0.35, DIM if imu else bad_col, 1, "r")
     if imu:
+        lab, _, val = live_label(imu.accel, not is_stationary(kin, imu))
         stats = (
             ("MOVING", "YES" if imu.moving else "NO"),
             ("TURNING", imu.turn if imu.turn != STRAIGHT else "NO"),
             ("ANGLE (est.)", f"{imu.heading:+.0f} deg"),
-            ("ACCEL", f"{live_accel(imu.accel)[1]} cm/s2"),
+            ("ACCEL", f"{lab} cm/s2" if val else lab),   # braking: the word only
             ("SPEED (est.)", f"{imu.speed:.1f} cm/s"),
             ("DIST. (est.)", f"{imu.distance / 100:.2f} m"),
         )
@@ -383,6 +391,20 @@ def live_accel(a):
     return (1, f"ACCEL {abs(a):.0f}") if a > 0 else (-1, f"BRAKE {abs(a):.0f}")
 
 
+def live_label(a, moving=True):
+    """Live accel card -> (text, colour, value shown). Acceleration keeps its value: "ACCEL 72" green.
+    Braking shows only the word: "BRAKING" red (braking numbers are in the EVENT LOG only). Inside
+    LIVE_DEADBAND_CM_S2: "CRUISING" while moving, "STOPPED" standing still (dimmed). None -> "--"."""
+    side, txt = live_accel(a)
+    if a is None:
+        return "--", DIM, False
+    if side > 0:
+        return txt, _side_color(1), True
+    if side < 0:
+        return "BRAKING", _side_color(-1), False
+    return ("CRUISING" if moving else "STOPPED"), DIM, False
+
+
 def display_state(state, accel):
     """The state to show: never ACCELERATING / BRAKING while the live accel is inside the deadband."""
     if state in (ACCELERATING, BRAKING) and accel is not None and live_accel(accel)[0] == 0:
@@ -406,10 +428,10 @@ def _levels(kind):
     return C.BRAKE_NORMAL_MIN, C.BRAKE_MEDIUM_MIN, C.BRAKE_HARD_MIN
 
 
-def _render_data_wide(kin, info, pressed, W, H, events=None):
+def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=False):
     """Full-screen data layout (acceleration / braking events), drawn directly at the window size.
-    Designed on a 1920x1080 grid and scaled to fit. Sets RESET_BTN (window px)."""
-    global RESET_BTN
+    Designed on a 1920x1080 grid and scaled to fit. Sets RESET_BTN and DOWNLOAD_BTN (window px)."""
+    global RESET_BTN, DOWNLOAD_BTN
     img = np.full((H, W, 3), BG, np.uint8)
     u = min(W / 1920, H / 1080)
     ox, oy = (W - 1920 * u) / 2, (H - 1080 * u) / 2
@@ -460,7 +482,7 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
         accel, a_src = kin.accel, "camera"
     else:
         accel, a_src = None, None
-    a_side, a_txt = live_accel(accel)
+    a_side = live_accel(accel)[0]
 
     # ---- row 1: state + level chip | speed (camera) | sensor   (cornering has priority in the state card)
     if corner:
@@ -508,17 +530,21 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
     else:
         T("NOT CONNECTED", 1145, 132, 1.3, C.STATE_COLORS["NO SENSOR"], 3)
 
-    # ---- row 2 left: live value (deadband: "0"), level chip, peak / duration, two-sided bar
+    # ---- row 2 left: live value (acceleration only; braking = the word, deadband = CRUISING / STOPPED),
+    # level chip, peak / duration (acceleration only), two-sided bar
     card(40, 170, 660, 390)
     T("ACCELERATION / BRAKING" + (f"  ({a_src})" if a_src else ""), 70, 215, 0.7, DIM)
+    lab, lab_col, show_val = live_label(accel, not is_stationary(kin, imu))
     if accel is None:
         T("--", 70, 330, 2.8, DIM, 6)
     else:
-        T(a_txt, 70, 330, 2.4, _side_color(a_side), 6)
-        T("cm/s2", 85 + tw(a_txt, 2.4, 6), 330, 0.8, DIM)
+        T(lab, 70, 330, 2.4, lab_col, 6)
+        if show_val:
+            T("cm/s2", 85 + tw(lab, 2.4, 6), 330, 0.8, DIM)
     if ongoing:
         w = chip(ongoing.level, 70, 392, lvl_col[ongoing.level], 0.65)
-        T(f"peak this event {ongoing.peak:.0f}   /   {ongoing.elapsed:.1f} s so far", 90 + w, 392, 0.65, TEXT)
+        if ongoing.kind == "ACCEL":   # braking: no live numbers (see the EVENT LOG)
+            T(f"peak this event {ongoing.peak:.0f}   /   {ongoing.elapsed:.1f} s so far", 90 + w, 392, 0.65, TEXT)
     elif accel is not None:
         T("no event", 70, 392, 0.65, DIM)
     bm = max(C.ACCEL_BAR_MAX, C.ACCEL_HARD_MIN * 1.5, C.BRAKE_HARD_MIN * 1.5)  # cm/s^2 at each end
@@ -609,15 +635,30 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
     else:
         T("none yet", 1320, 525, 0.7, DIM)
 
-    # ---- row 3: one event log, newest first
+    # ---- row 3: one event log, newest first; DOWNLOAD CSV top right (all events since the reset)
     lx0, lx1 = 40, 1340
     card(lx0, 580, lx1 - lx0, 460)
-    T("EVENT LOG  -  acceleration, braking, cornering", 70, 625, 0.7, DIM)
+    title = "EVENT LOG  -  acceleration, braking, cornering"
+    T(title, 70, 625, 0.7, DIM)
+    dl_lab = "DOWNLOAD CSV  (d)"
+    dw = tw(dl_lab, 0.55, 2) + 40
+    dx0, dx1, dy0, dy1 = lx1 - 20 - dw, lx1 - 20, 597, 641
+    can_export = events is not None and bool(events.run_events)
+    if can_export:
+        card(dx0, dy0, dw, dy1 - dy0, (60, 60, 230) if download_pressed else (58, 56, 54), (90, 88, 86))
+        T(dl_lab, (dx0 + dx1) / 2, 626, 0.55, (255, 255, 255), 2, "c")
+        DOWNLOAD_BTN = (X(dx0), Y(dy0), X(dx1) - X(dx0), Y(dy1) - Y(dy0))
+    else:   # no events yet: dimmed, not clickable
+        card(dx0, dy0, dw, dy1 - dy0, (36, 34, 32), (48, 46, 44))
+        T(dl_lab, (dx0 + dx1) / 2, 626, 0.55, (85, 85, 85), 2, "c")
+        DOWNLOAD_BTN = (0, 0, 0, 0)
     reason = events.pause_reason if events is not None else None
+    room = dx0 - 20 - (70 + tw(title, 0.7) + 25)   # space between the title and the button
     if reason:   # why no new rows come
-        T(f"paused - {reason}", lx1 - 25, 625, 0.62, C.STATE_COLORS["NO SENSOR"], 2, "r")
+        txt = f"paused - {reason}"
+        T(txt, dx0 - 20, 625, min(0.62, 0.62 * room / tw(txt, 0.62, 2)), C.STATE_COLORS["NO SENSOR"], 2, "r")
     else:
-        T("newest first", lx1 - 25, 625, 0.55, DIM, 1, "r")
+        T("newest first", dx0 - 20, 625, 0.55, DIM, 1, "r")
     cx_time, cx_event, cx_level, cx_peak, cx_dur = 70, 300, 740, 960, 1130
     cols = ((cx_time, "TIME"), (cx_event, "EVENT"), (cx_level, "LEVEL"), (cx_peak, "PEAK  (cm/s2)"),
             (cx_dur, "DURATION"))
@@ -682,14 +723,42 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
     return img
 
 
-def render_data(kin, info=None, reset_pressed=False, size=None, events=None):
+def _draw_toast(img, toast):
+    """Message bar at the bottom of the data view (DOWNLOAD CSV result). toast = (text, ok):
+    ok True = green, False = red, None = neutral."""
+    if not toast:
+        return
+    text, ok = toast
+    H, W = img.shape[:2]
+    col = {True: _type_color("ACCEL"), False: _type_color("BRAKE")}.get(ok, TEXT)
+    s = max(0.45, 0.8 * min(W / 1920, H / 1080))
+    th = 2 if s >= 0.6 else 1
+    (tw_, th_), _ = cv2.getTextSize(text, FONT, s, th)
+    if tw_ > W - 60:   # long path: shrink to fit
+        s *= (W - 60) / tw_
+        (tw_, th_), _ = cv2.getTextSize(text, FONT, s, th)
+    pad = max(8, int(th_ * 0.8))
+    x0, x1 = (W - tw_) // 2 - pad, (W + tw_) // 2 + pad
+    y1 = H - max(10, H // 40)
+    y0 = y1 - th_ - 2 * pad
+    roi = img[max(0, y0):y1, max(0, x0):x1]
+    roi[:] = cv2.addWeighted(np.full_like(roi, (14, 14, 14)), 0.9, roi, 0.1, 0)
+    cv2.rectangle(img, (x0, y0), (x1, y1), col, max(1, th), AA)
+    put(img, text, ((W - tw_) // 2, y1 - pad), s, col, th)
+
+
+def render_data(kin, info=None, reset_pressed=False, size=None, events=None, download_pressed=False, toast=None):
     """The telemetry on its own (full-screen data view / separate Data window). Wide windows get the
-    full-screen events layout; narrow ones get the compact panel scaled to fit. Sets RESET_BTN (window px).
-    events: fusion/events.EventDetector (None = no event data)."""
-    global RESET_BTN
+    full-screen events layout (with DOWNLOAD CSV); narrow ones get the compact panel scaled to fit.
+    Sets RESET_BTN / DOWNLOAD_BTN (window px). events: fusion/events.EventDetector (None = no event data).
+    toast: (text, ok) shown at the bottom (DOWNLOAD CSV result), None = nothing."""
+    global RESET_BTN, DOWNLOAD_BTN
     W, H = tuple(size or (int(PW * 1.5), int(PH * 1.5)))
     if W >= 1.25 * H and W >= 800:
-        return _render_data_wide(kin, info, reset_pressed, W, H, events)
+        img = _render_data_wide(kin, info, reset_pressed, W, H, events, download_pressed)
+        _draw_toast(img, toast)
+        return img
+    DOWNLOAD_BTN = (0, 0, 0, 0)   # compact panel: key d only
     panel, (bx, by, bw, bh) = _panel(kin, info, reset_pressed)
     s = min(W / PW, H / PH)
     pw, ph = max(1, int(PW * s)), max(1, int(PH * s))
@@ -698,12 +767,14 @@ def render_data(kin, info=None, reset_pressed=False, size=None, events=None):
     img[y0:y0 + ph, x0:x0 + pw] = cv2.resize(panel, (pw, ph),
                                              interpolation=cv2.INTER_CUBIC if s > 1 else cv2.INTER_AREA)
     RESET_BTN = (x0 + int(bx * s), y0 + int(by * s), int(bw * s), int(bh * s))
+    _draw_toast(img, toast)
     return img
 
 
 def render(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), reset_pressed=False, size=None):
     """Full-screen map + small telemetry panel bottom-right. Sets RESET_BTN (screen px)."""
-    global RESET_BTN
+    global RESET_BTN, DOWNLOAD_BTN
+    DOWNLOAD_BTN = (0, 0, 0, 0)   # no event log here
     size = tuple(size or C.DASHBOARD_SIZE)
     img = render_map(kin, track, info, trail_px, frame_size, size)
     W, H = size

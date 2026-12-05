@@ -105,6 +105,7 @@ OFF_TRACK_CM = 10.0         # farther than this from the line = OFF TRACK (corri
 # ---------------------------------------------------------------- logging / terminal
 LOG_DIR = _os.path.join(_ROOT, "logs", "camera")            # one run_<datetime>.csv is written here per run
 IMU_LOG_DIR = _os.path.join(_ROOT, "logs", "imu")          # sensor readings, one imu_<datetime>.csv per run
+EVENT_EXPORT_DIR = _os.path.join(_os.path.expanduser("~"), "Downloads")  # DOWNLOAD CSV (key d) saves here; missing -> IMU_LOG_DIR
 CSV_FLUSH_EVERY = 30        # flush the CSV to disk every N rows
 PRINT_INTERVAL_S = 5.0      # periodic terminal summary; state changes print immediately
 
@@ -115,7 +116,7 @@ TRAIL_MAX = 600             # number of past positions kept for the map trail
 TRAIL_COLOR = (255, 130, 0) # colour of the driven path (trajectory) on the map, in B,G,R order (blue)
 TRAIL_WIDTH = 8             # width of the driven path on the map (was 18)
 TRAIL_OPACITY = 0.5         # 0 = invisible ... 1 = solid
-LIVE_DEADBAND_CM_S2 = 5.0   # live accel display: smaller values show "0" (no ACCEL / BRAKE flicker at idle)
+LIVE_DEADBAND_CM_S2 = 5.0   # live accel display: smaller values show CRUISING / STOPPED (no ACCEL / BRAKING flicker at idle)
 ACCEL_BAR_MAX = 100.0       # cm/s^2 shown at the end of the acceleration bar
 SHOW_DASHBOARD = True       # False = camera window only
 FULLSCREEN = False          # False = separate windows (see SEPARATE_DATA_WINDOW); True = one full-screen window (v switches view)
@@ -148,6 +149,7 @@ STATE_COLORS = {
     "NO SENSOR": (0, 140, 255),
     "REVERSING": (220, 110, 200),
 }
+TOAST_S = 3.0               # data view: how long the DOWNLOAD CSV message stays on screen (s)
 EVENT_COLORS = {            # data view: event type and level colours
     "ACCEL": (90, 210, 90),
     "BRAKE": (70, 70, 245),

@@ -72,6 +72,7 @@ Thresholds = namedtuple("Thresholds", "accel_min accel_medium accel_hard brake_m
                                   C.IMU_GAP_S))
 
 CSV_HEADER = ["time", "type", "level", "peak_cms2", "duration_s", "direction", "turn_deg"]
+EXPORT_HEADER = ["date"] + CSV_HEADER   # DOWNLOAD CSV: same columns with the date in front
 
 
 def thresholds_from_config():
@@ -131,6 +132,61 @@ def event_label(e):
     return NAMES[e.kind]
 
 
+def csv_row(e):
+    """One finished Event as written to the events CSV (and the DOWNLOAD CSV export)."""
+    return [e.start, NAMES[e.kind], e.level, f"{e.peak:.1f}", f"{e.duration:.2f}",
+            e.direction or "", "" if e.angle is None else f"{e.angle:.0f}"]
+
+
+def export_dir():
+    """Where DOWNLOAD CSV saves: EVENT_EXPORT_DIR, or logs/imu if that folder is missing."""
+    d = getattr(C, "EVENT_EXPORT_DIR", None)
+    return d if d and os.path.isdir(d) else C.IMU_LOG_DIR
+
+
+def export_csv(det, directory, now=None):
+    """Write every event since the last reset (oldest first), then a summary (counts per type x level and
+    the thresholds used), to <directory>/events_export_<YYYYMMDD_HHMMSS>.csv. An existing file is never
+    overwritten (_2, _3 ... is added). Returns (number of events, path); raises OSError if it can't be written."""
+    th = det.th
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+    os.makedirs(directory, exist_ok=True)
+    n = 1
+    while True:
+        path = os.path.join(directory, f"events_export_{stamp}" + (f"_{n}" if n > 1 else "") + ".csv")
+        try:
+            f = open(path, "x", newline="", encoding="utf-8")   # "x": fails if the file exists
+            break
+        except FileExistsError:
+            n += 1
+    try:
+        with f:
+            w = csv.writer(f)
+            w.writerow(EXPORT_HEADER)
+            for date, e in det.run_events:
+                w.writerow([date] + csv_row(e))
+            w.writerow([])
+            w.writerow(["summary", "type", "level", "count"])
+            for kind in TYPES:
+                for lv in (CORNER_LEVELS if kind == CORNER else LEVELS):
+                    w.writerow(["", NAMES[kind], lv, det.count(kind, lv)])
+                w.writerow(["", NAMES[kind], "Total", det.count(kind)])
+            w.writerow([])
+            w.writerow(["thresholds", "type", "level", "min_cms2"])
+            for kind, values in ((ACCEL, (th.accel_min, th.accel_medium, th.accel_hard)),
+                                 (BRAKE, (th.brake_min, th.brake_medium, th.brake_hard)),
+                                 (CORNER, (th.corner_medium, th.corner_hard))):
+                for lv, v in zip(CORNER_LEVELS if kind == CORNER else LEVELS, values):
+                    w.writerow(["", NAMES[kind], lv, f"{v:g}"])
+    except BaseException:
+        try:
+            os.remove(path)   # no half-written file left behind
+        except OSError:
+            pass
+        raise
+    return len(det.run_events), path
+
+
 def log_rows(det, n):
     """The EVENT LOG table: events in progress first (newest corner, then acceleration / braking),
     then finished events newest first; at most n rows."""
@@ -163,6 +219,7 @@ class EventDetector:
     def reset(self):
         """Clear events and counts (RESET button / key r). The CSV keeps going."""
         self.events = deque(maxlen=200)   # finished events of all types, newest first
+        self.run_events = []              # every finished event since the reset, oldest first: (date, Event)
         self.counts = {(k, lv): 0 for k in TYPES for lv in LEVELS}
         self.corner_counts = {(lv, d): 0 for lv in CORNER_LEVELS for d in (LEFT, RIGHT)}
         self.last_corner = None           # newest finished cornering Event
@@ -387,6 +444,7 @@ class EventDetector:
         e = Event(wall_str(c["wall"]), kind, level_of(kind, c["peak"], self.th), c["peak"],
                   t - c["t0"], direction, angle, c["t0"], c["t_peak"], t)
         self.events.appendleft(e)
+        self.run_events.append((time.strftime("%Y-%m-%d", time.localtime(c["wall"])), e))
         self.counts[(kind, e.level)] += 1
         if kind == CORNER:
             self.corner_counts[(e.level, direction)] += 1
@@ -404,8 +462,7 @@ class EventDetector:
             self._csv = csv.writer(self._file)
             self._csv.writerow(CSV_HEADER)
             print(f"Event log: {self.log_path}")
-        self._csv.writerow([e.start, NAMES[e.kind], e.level, f"{e.peak:.1f}", f"{e.duration:.2f}",
-                            e.direction or "", "" if e.angle is None else f"{e.angle:.0f}"])
+        self._csv.writerow(csv_row(e))
         self._file.flush()  # events are rare: write each one straight away
 
     def close(self):
