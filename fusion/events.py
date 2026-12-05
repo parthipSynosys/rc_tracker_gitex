@@ -150,10 +150,11 @@ def export_dir():
     return d if d and os.path.isdir(d) else C.IMU_LOG_DIR
 
 
-def export_csv(det, directory, now=None, score=None, game=None):
+def export_csv(det, directory, now=None, score=None, game=None, ended=None):
     """Write every event since the last reset / game start (oldest first), then a summary (counts per type x
     level and the thresholds used) and, with score (fusion/score.Score), the score breakdown, to
-    <directory>/events_export_<YYYYMMDD_HHMMSS>.csv. game: game number for the score section. An existing
+    <directory>/events_export_<YYYYMMDD_HHMMSS>.csv. game: game number for the score section, ended: how the
+    game ended ("finish" / "button" / "running"). An existing
     file is never overwritten (_2, _3 ... is added). Returns (number of events, path); raises OSError if it
     can't be written."""
     th = det.th
@@ -195,6 +196,8 @@ def export_csv(det, directory, now=None, score=None, game=None):
                     w.writerow(["", c.name, "--" if c.kept is None else c.kept, c.available,
                                 "" if c.lost is None else c.lost, c.detail])
                 w.writerow(["", "Total", "--" if score.total is None else score.total, score.available, "", ""])
+                if ended:
+                    w.writerow(["", "ended", ended, "", "", ""])
     except BaseException:
         try:
             os.remove(path)   # no half-written file left behind

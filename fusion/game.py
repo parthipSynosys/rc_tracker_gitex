@@ -1,30 +1,50 @@
 """Driving game timer. Pure Python: every method takes `now` (time.perf_counter() seconds), so it is testable.
 
 READY (no game yet) -> START -> RUNNING (countdown GAME_TIME_S -> 0:00) -> OVERTIME (keeps counting)
--> END -> FINISHED (time frozen) -> START -> the next game (number + 1).
+-> END (button, or the car reached FINISH) -> FINISHED (time frozen) -> START -> the next game (number + 1).
+GAME_AUTO_START: START arms the game (ARMED) and the timer starts when the car leaves the START zone.
 """
 import math
 
 import config as C
 
-READY, RUNNING, OVERTIME, FINISHED = "READY", "RUNNING", "OVERTIME", "FINISHED"
+READY, ARMED, RUNNING, OVERTIME, FINISHED = "READY", "ARMED", "RUNNING", "OVERTIME", "FINISHED"
+BY_FINISH, BY_BUTTON = "finish", "button"   # how a game ended
 
 
 class GameTimer:
     def __init__(self, duration=None):
         self.duration = C.GAME_TIME_S if duration is None else duration
-        self.number = 0           # game number, + 1 at every START
+        self.number = 0           # game number, + 1 at every START (or arm)
         self.t_start = None
         self.t_end = None
+        self.armed = False        # waiting for the car to leave START (GAME_AUTO_START)
+        self.end_reason = None    # BY_FINISH / BY_BUTTON once ended
         self.sensor = False       # set by monitor.py: the sensor was connected at some point during this game
 
-    def start(self, now):
+    def arm(self):
+        """START GAME with GAME_AUTO_START: new game number, timer not running yet."""
+        self._prev = (self.t_start, self.t_end, self.end_reason, self.sensor)   # restored by cancel()
         self.number += 1
-        self.t_start, self.t_end, self.sensor = now, None, False
+        self.armed, self.t_start, self.t_end, self.end_reason, self.sensor = True, None, None, None, False
 
-    def end(self, now):
+    def start(self, now):
+        """Timer starts now (a new game, or the armed one)."""
+        if not self.armed:
+            self.number += 1
+            self.sensor = False
+        self.armed, self.t_start, self.t_end, self.end_reason = False, now, None, None
+
+    def cancel(self):
+        """END while only armed: back to before this START."""
+        if self.armed:
+            self.armed = False
+            self.number -= 1
+            self.t_start, self.t_end, self.end_reason, self.sensor = self._prev
+
+    def end(self, now, reason=BY_BUTTON):
         if self.active(now):
-            self.t_end = now
+            self.t_end, self.end_reason = now, reason
 
     def active(self, now):
         """A game is running (RUNNING or OVERTIME)."""
@@ -36,6 +56,8 @@ class GameTimer:
         return max(0.0, (self.t_end if self.t_end is not None else now) - self.t_start)
 
     def state(self, now):
+        if self.armed:
+            return ARMED
         if self.t_start is None:
             return READY
         if self.t_end is not None:

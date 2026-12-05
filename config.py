@@ -185,6 +185,9 @@ THEMES = {
         "disabled_bg": (240, 236, 232),
         "disabled_text": (184, 170, 158),
         "header_bg": (255, 255, 255),
+        "start_flag": (60, 165, 40),    # map: START flag (green), FINISH flag (dark chequers), finish radius (blue)
+        "finish_flag": (42, 23, 15),
+        "finish_ring": (242, 97, 22),
     },
     "dark": {
         "bg": (18, 18, 18), "card": (32, 30, 28), "card_edge": (58, 56, 54), "shadow": None,
@@ -197,6 +200,7 @@ THEMES = {
         "over_bg": (40, 36, 70), "bar_bg": (48, 46, 44), "row_alt": (38, 36, 34), "row_new": (56, 54, 52),
         "row_ongoing": (44, 42, 40), "button_text": (255, 255, 255), "disabled_bg": (36, 34, 32),
         "disabled_text": (85, 85, 85), "header_bg": (24, 22, 20),
+        "start_flag": (0, 200, 0), "finish_flag": (0, 0, 230), "finish_ring": (0, 0, 230),
     },
 }
 THEME = THEMES[THEME_NAME]
@@ -215,6 +219,14 @@ SCORE_DEDUCT = {            # points lost per event, by type and level (a catego
     "acceleration": {"NORMAL": 2, "MEDIUM": 5, "HARD": 10},
     "cornering": {"MEDIUM": 5, "HARD": 10},
 }
+# START / FINISH: saved with the track (track editor: s / f then click); these are the fallbacks
+GAME_START_PX = None        # (x, y) camera px when track.json has no "start"; None = first track point
+GAME_FINISH_PX = None       # (x, y) camera px when track.json has no "finish"; None = last track point (loop: the first)
+GAME_FINISH_RADIUS_CM = 8.0 # FINISH (and the START zone) = within this distance of the point
+GAME_MIN_DISTANCE_CM = 100.0  # FINISH counts only after leaving START and driving this far ...
+GAME_MIN_PROGRESS_PCT = 50.0  # ... or (closed track) covering this much of the track
+GAME_AUTO_START = False     # True: START GAME arms the game; the timer starts when the car leaves the START zone
+FINISH_POPUP_S = 5.0        # map: how long the FINISH! card stays
 TIME_PENALTY_EVERY_S = 4.0  # overtime: TIME_PENALTY_POINTS lost for every completed this many seconds
 TIME_PENALTY_POINTS = 1
 TURN_COLOR = (0, 180, 255)  # amber: turn lamp on the dashboard and blinkers on the car

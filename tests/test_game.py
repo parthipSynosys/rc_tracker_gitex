@@ -148,8 +148,12 @@ def test_event_started_before_start_counts_from_start():
 
 # ------------------------------------------------------------------ wiring
 def _fake_monitor(det):
-    return types.SimpleNamespace(game=GameTimer(), events=det, _imu_connected=True, _toast=None,
-                                 _dl_flash_until=0.0)
+    from finish import FinishWatcher
+    m = types.SimpleNamespace(game=GameTimer(), events=det, _imu_connected=True, _toast=None, _dl_flash_until=0.0,
+                              track=None, finish=FinishWatcher(), _popup=None)
+    m._begin_game = lambda now: monitor.Monitor._begin_game(m, now)
+    m._end_game = lambda now, why: monitor.Monitor._end_game(m, now, why)
+    return m
 
 
 def test_toggle_game_and_per_game_csv():

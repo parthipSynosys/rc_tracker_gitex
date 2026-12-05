@@ -1,4 +1,7 @@
-"""Track polyline: load/save, projection of a position onto it, and drawing helpers."""
+"""Track polyline: load/save, projection of a position onto it, and drawing helpers.
+
+The game's START and FINISH points (camera px) and the finish radius (cm) are saved with the track;
+game_points() falls back to config GAME_START_PX / GAME_FINISH_PX, then to the track's ends."""
 import json
 import math
 import os
@@ -9,11 +12,18 @@ import numpy as np
 import config as C
 
 
+def _pt(p):
+    return None if p is None else (float(p[0]), float(p[1]))
+
+
 class Track:
-    def __init__(self, points=None, closed=False, frame_size=None):
+    def __init__(self, points=None, closed=False, frame_size=None, start=None, finish=None, finish_radius_cm=None):
         self.points = [tuple(map(float, p)) for p in (points or [])]
         self.closed = bool(closed)
         self.frame_size = tuple(frame_size) if frame_size else None
+        self.start = _pt(start)          # game START (camera px), None = fallback (game_points)
+        self.finish = _pt(finish)        # game FINISH (camera px), may equal START (a lap)
+        self.finish_radius_cm = finish_radius_cm
 
     # ------------------------------------------------------------ file I/O
     @classmethod
@@ -23,7 +33,8 @@ class Track:
             return None
         with open(path, "r", encoding="utf-8") as f:
             d = json.load(f)
-        return cls(d.get("points", []), d.get("closed", False), d.get("frame_size"))
+        return cls(d.get("points", []), d.get("closed", False), d.get("frame_size"),
+                   d.get("start"), d.get("finish"), d.get("finish_radius_cm"))
 
     def save(self, path=None):
         path = path or C.TRACK_FILE
@@ -32,6 +43,11 @@ class Track:
             "closed": self.closed,
             "frame_size": list(self.frame_size) if self.frame_size else None,
         }
+        for key, p in (("start", self.start), ("finish", self.finish)):
+            if p is not None:
+                data[key] = [round(p[0], 1), round(p[1], 1)]
+        if self.finish_radius_cm is not None:
+            data["finish_radius_cm"] = self.finish_radius_cm
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
 
@@ -96,10 +112,39 @@ class Track:
         }
 
 
+def game_points(track):
+    """(start px, finish px, finish radius cm) of the game. Each point: track.json, else config GAME_START_PX /
+    GAME_FINISH_PX, else the track's first / last point (closed track: FINISH = START = first point).
+    A point is None when nothing gives it."""
+    pts = track.points if track is not None else []
+    start = (track.start if track is not None else None) or _pt(C.GAME_START_PX) or (pts[0] if pts else None)
+    finish = (track.finish if track is not None else None) or _pt(C.GAME_FINISH_PX)
+    if finish is None and pts:
+        finish = pts[0] if track.closed or len(pts) < 2 else pts[-1]
+    radius = track.finish_radius_cm if track is not None and track.finish_radius_cm else C.GAME_FINISH_RADIUS_CM
+    return start, finish, float(radius)
+
+
 # ---------------------------------------------------------------- drawing
-def draw_track(img, track, corridor_px=None, show_ends=True):
-    """Draw the track on a camera frame: optional corridor, line, arrows, start/finish."""
+def draw_game_points(img, track, cm_per_px=None):
+    """START / FINISH of the game on a camera frame (finish radius circle once the cm scale is known)."""
+    start, finish, radius = game_points(track)
+    if finish is not None and cm_per_px:
+        cv2.circle(img, (int(finish[0]), int(finish[1])), max(2, int(radius / cm_per_px)), C.FINISH_COLOR, 1,
+                   cv2.LINE_AA)
+    same = start is not None and finish is not None and math.dist(start, finish) < 1
+    for p, col, lab, dy in ((start, C.START_COLOR, "START", -8), (finish, C.FINISH_COLOR, "FINISH", 14 if same else -8)):
+        if p is None:
+            continue
+        cv2.circle(img, (int(p[0]), int(p[1])), 9, col, -1, cv2.LINE_AA)
+        cv2.putText(img, lab, (int(p[0]) + 12, int(p[1]) + dy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+
+
+def draw_track(img, track, corridor_px=None, show_ends=True, cm_per_px=None):
+    """Draw the track on a camera frame: optional corridor, line, arrows, START / FINISH of the game."""
     if track is None or not track.points:
+        if show_ends:   # no track: START / FINISH from config only
+            draw_game_points(img, track, cm_per_px)
         return
     pts = np.array(track.points, dtype=np.int32).reshape(-1, 1, 2)
     closed = track.closed and len(track.points) >= 3
@@ -124,11 +169,5 @@ def draw_track(img, track, corridor_px=None, show_ends=True):
                         C.TRACK_COLOR, 2, cv2.LINE_AA, tipLength=0.7)
     for p in track.points:
         cv2.circle(img, (int(p[0]), int(p[1])), 3, C.TRACK_COLOR, -1, cv2.LINE_AA)
-    if show_ends:
-        sx, sy = track.points[0]
-        cv2.circle(img, (int(sx), int(sy)), 9, C.START_COLOR, -1, cv2.LINE_AA)
-        cv2.putText(img, "START", (int(sx) + 12, int(sy) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, C.START_COLOR, 1, cv2.LINE_AA)
-        if not track.closed and len(track.points) >= 2:
-            fx, fy = track.points[-1]
-            cv2.circle(img, (int(fx), int(fy)), 9, C.FINISH_COLOR, -1, cv2.LINE_AA)
-            cv2.putText(img, "FINISH", (int(fx) + 12, int(fy) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, C.FINISH_COLOR, 1, cv2.LINE_AA)
+    if show_ends:   # START / FINISH on top of the line
+        draw_game_points(img, track, cm_per_px)

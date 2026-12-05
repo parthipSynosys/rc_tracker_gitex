@@ -9,7 +9,7 @@ motion state, route following, live dashboard, CSV log.
 ## Workflow
 1. `python generate_marker.py` -> `marker_0.png`. Print it so the **black square is exactly
    `MARKER_SIZE_CM` wide** (config.py, default 8 cm) and stick it flat on top of the object.
-2. `python track_editor.py` -> draw the route, press `s` to save `track.json`.
+2. `python track_editor.py` -> draw the route, `s` + click = game START, `f` + click = FINISH, press `w` to save `track.json`.
 3. `python monitor.py` -> full-screen animated city dashboard: the marker is drawn as a car driving
    through a generated Dubai-style city, with a small telemetry panel bottom-right.
    Logs to `logs/camera/run_<datetime>.csv`.
@@ -103,8 +103,8 @@ kept across reconnects.
 ## Keys
 | Script | Keys |
 |---|---|
-| track_editor | left click add - right click / `u` undo - `c` clear - `l` loop on/off - `a` add marker position - `s` save - `q` quit |
-| monitor | `g` START GAME / END GAME on the data view (30 s timer, score out of 100; or click the button) - `r` reset stats (or click RESET STATS) - `d` save every event since the reset as CSV to Downloads (or click DOWNLOAD CSV on the data view's EVENT LOG; folder: `EVENT_EXPORT_DIR`) - `f` full screen <-> windows (starts in windows: **Map**, **Data** and **Camera** each in their own window, drag them anywhere, e.g. the map onto a second screen) - `v` / Tab next view in full screen (camera, dashboard, map, data) - `m` map view in full screen - `q` / Esc quit |
+| track_editor | left click add - right click / `u` undo - `c` clear - `l` loop on/off - `a` add marker position - `s` then click = game START - `f` then click = game FINISH (may be the START spot) - `w` save - `q` quit |
+| monitor | `g` START GAME / END GAME on the data view (30 s timer, score out of 100; or click the button; the game also ends by itself when the car reaches FINISH after leaving START and driving `GAME_MIN_DISTANCE_CM`, or `GAME_MIN_PROGRESS_PCT` of a loop; with `GAME_AUTO_START` the timer starts when the car leaves START) - `r` reset stats (or click RESET STATS) - `d` save every event since the reset as CSV to Downloads (or click DOWNLOAD CSV on the data view's EVENT LOG; folder: `EVENT_EXPORT_DIR`) - `f` full screen <-> windows (starts in windows: **Map**, **Data** and **Camera** each in their own window, drag them anywhere, e.g. the map onto a second screen) - `v` / Tab next view in full screen (camera, dashboard, map, data) - `m` map view in full screen - `q` / Esc quit |
 
 ## Other
 - All settings (thresholds, windows, off-track distance, colours) are in `config.py`.

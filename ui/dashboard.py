@@ -26,6 +26,7 @@ from datetime import datetime
 
 import game as G
 import score as S
+from track import game_points
 from events import CORNER, LEFT, PAUSE_DISCONNECTED, is_stationary, log_rows
 from kinematics import ACCELERATING, BRAKING, CRUISING, IMU, LEFT, RIGHT, STRAIGHT
 
@@ -157,8 +158,9 @@ def _draw_car(img, c, heading, color, braking, ui, layer="body", turn=STRAIGHT):
 
 
 # ------------------------------------------------------------------ full-screen map
-def render_map(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), size=None):
-    """Full-screen Dubai map with route, trail and the moving car (no telemetry panel)."""
+def render_map(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), size=None, popup=None):
+    """Full-screen Dubai map with route, trail, game START / FINISH flags and the moving car (no telemetry panel).
+    popup: FINISH! card dict (time, over, score, available) shown on top, None = none."""
     global _last_heading
     size = tuple(size or C.DASHBOARD_SIZE)
     W, H = size
@@ -217,15 +219,6 @@ def render_map(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), 
     if has_route:
         if len(track.points) >= 2 and not city:
             cv2.polylines(img, [pts], closed, ROUTE, max(2, int(3 * ui)), AA)
-        for p, col, lab in ((pts[0, 0], C.START_COLOR, "START"),
-                            (pts[-1, 0], C.FINISH_COLOR, "FINISH")):
-            if lab == "FINISH" and (track.closed or len(track.points) < 2):
-                continue
-            cv2.circle(img, tuple(int(v) for v in p), int(9 * ui), col, -1, AA)
-            cv2.circle(img, tuple(int(v) for v in p), int(9 * ui), (255, 255, 255), 2, AA)
-            org = (p[0] + 14 * ui, p[1] + 5 * ui)
-            put(img, lab, org, 0.5 * ui, (0, 0, 0), max(3, int(5 * ui)))
-            put(img, lab, org, 0.5 * ui, (255, 255, 255), max(1, int(2 * ui)))
 
     n = len(trail)
     if n >= 2:
@@ -235,6 +228,8 @@ def render_map(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), 
             cv2.line(layer, trail[i - 1], trail[i], tuple(int(v * k) for v in C.TRAIL_COLOR),
                      max(1, int((2 if city else 3) * ui)), AA)
         img = cv2.addWeighted(layer, C.TRAIL_OPACITY, img, 1 - C.TRAIL_OPACITY, 0)
+
+    _game_flags(img, track, to_screen, f, kin, ui)   # START / FINISH (one of each), under the car
 
     if car is not None:
         if info is not None and not info["on_track"]:
@@ -246,9 +241,76 @@ def render_map(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), 
             max(1, int(2 * ui)))
 
     _title(img, kin, ui)
+    if popup:
+        _finish_popup(img, popup, ui)
     if not city:
         put(img, dubai_map.attribution(), (10 * ui, H - 10 * ui), 0.38 * ui, (170, 170, 170), 1)
     return img
+
+
+def _flag(img, base, kind, ui, side=1):
+    """A flag on a pole standing at `base` (screen px): START = green flag, FINISH = chequered. side -1 = flies left."""
+    bx, by = base
+    ph, fw, fh = 38 * ui, 24 * ui, 15 * ui          # pole height, flag width / height
+    top = by - ph
+    pole = THM["text"] if C.THEME_NAME == "light" else (255, 255, 255)
+    cv2.circle(img, _ipt((bx, by)), max(3, int(4 * ui)), pole, -1, AA)
+    cv2.line(img, _ipt((bx, by)), _ipt((bx, top)), pole, max(2, int(2.5 * ui)), AA)
+    x0, x1 = (bx, bx + side * fw) if side > 0 else (bx + side * fw, bx)
+    if kind == "START":
+        col = THM["start_flag"]
+        _poly(img, [(bx, top), (bx + side * fw, top + fh / 2), (bx, top + fh)], col, (255, 255, 255))
+    else:
+        col = THM["finish_flag"]
+        n, m = 4, 3                                   # chequers: n x m
+        for i in range(n):
+            for j in range(m):
+                c = col if (i + j) % 2 == 0 else (255, 255, 255)
+                cv2.rectangle(img, _ipt((x0 + i * fw / n, top + j * fh / m)),
+                              _ipt((x0 + (i + 1) * fw / n, top + (j + 1) * fh / m)), c, -1)
+        cv2.rectangle(img, _ipt((x0, top)), _ipt((x1, top + fh)), col, 1, AA)
+    org = (x1 + 6 * ui, top + fh * 0.8) if side > 0 else (x0 - 6 * ui, top + fh * 0.8)
+    anchor = "l" if side > 0 else "r"
+    put(img, kind, org, 0.55 * ui, (255, 255, 255), max(3, int(5 * ui)), anchor)   # outline for any background
+    put(img, kind, org, 0.55 * ui, col, max(1, int(2 * ui)), anchor)
+
+
+def _game_flags(img, track, to_screen, f, kin, ui):
+    """The game's START (green flag) and FINISH (chequered flag + faint circle of the finish radius)."""
+    start, finish, radius = game_points(track)
+    if finish is not None and kin.scale:
+        c, r = _ipt(to_screen(finish)), max(3, int(radius / kin.scale * f))
+        layer = img.copy()
+        cv2.circle(layer, c, r, THM["finish_ring"], -1, AA)
+        img[:] = cv2.addWeighted(layer, 0.15, img, 0.85, 0)
+        cv2.circle(img, c, r, THM["finish_ring"], max(1, int(2 * ui)), AA)
+    same = start is not None and finish is not None and math.dist(start, finish) < 1
+    if start is not None:
+        _flag(img, to_screen(start), "START", ui, -1 if same else 1)   # same spot: START flies left, FINISH right
+    if finish is not None:
+        _flag(img, to_screen(finish), "FINISH", ui, 1)
+
+
+def _finish_popup(img, popup, ui):
+    """FINISH! card at the top of the map: 'FINISH!  Time 0:27  -  Score 82 / 100' (overtime time in red)."""
+    H, W = img.shape[:2]
+    parts = [("FINISH!", 1.1, ACCENT, 3), ("    Time ", 0.75, DIM, 2),
+             (popup["time"], 0.85, THM["over"] if popup["over"] else TEXT, 3), ("   -   Score ", 0.75, DIM, 2),
+             (f"{popup['score']} / {popup['available']}", 0.85, ACCENT, 3)]
+    sizes = [cv2.getTextSize(t, FONT, s * ui, max(1, int(th * ui)))[0] for t, s, _, th in parts]
+    tw_ = sum(w for w, _ in sizes)
+    pad, ch = int(28 * ui), int(80 * ui)
+    x0, y0 = max(0, (W - tw_) // 2 - pad), int(110 * ui)
+    x1, y1 = min(W - 1, x0 + tw_ + 2 * pad), y0 + ch
+    if THM["shadow"] is not None:
+        cv2.rectangle(img, (x0 + 3, y0 + 5), (x1 + 3, y1 + 5), THM["shadow"], -1)
+    cv2.rectangle(img, (x0, y0), (x1, y1), CARD, -1)
+    cv2.rectangle(img, (x0, y0), (x1, y1), CARD_EDGE, 1)
+    cv2.rectangle(img, (x0, y0), (x1, y0 + max(3, int(5 * ui))), ACCENT, -1)
+    x, base = x0 + pad, y0 + ch // 2 + int(14 * ui)
+    for (t, sc, col, th), (w, _) in zip(parts, sizes):
+        put(img, t, (x, base), sc * ui, col, max(1, int(th * ui)))
+        x += w
 
 
 def _title(img, kin, ui):
@@ -628,8 +690,10 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
     over_now = g_state == G.OVERTIME
     card(1120, r1, 760, r1h, THM["over_bg"] if over_now else CARD, THM["over"] if over_now else ACCENT)
     n = game.number if game is not None else 0
-    if g_state == G.READY:
+    if g_state in (G.READY, G.ARMED):
         lab, lab_col, clock, c_col = "GAME TIMER", DIM, G.GameTimer(C.GAME_TIME_S).clock(0.0), TEXT
+        if g_state == G.ARMED:
+            lab, lab_col = f"ARMED - leave START to begin  |  Game #{n}", ACCENT
     else:
         clock, rem = game.clock(now), game.remaining(now)
         if g_state == G.RUNNING:
@@ -638,14 +702,15 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
         elif over_now:
             lab, lab_col, c_col = f"OVERTIME  -  Game #{n}", THM["over"], THM["over"]
         else:
-            lab, lab_col = f"FINISHED  -  Game #{n}", DIM
+            how = "FINISHED - reached FINISH" if game.end_reason == G.BY_FINISH else "ENDED - button"
+            lab, lab_col = f"{how}  |  Game #{n}", THM["ok"] if game.end_reason == G.BY_FINISH else DIM
             c_col = THM["over"] if rem < 0 else TEXT
     T(lab, 1145, r1 + 42, 0.65, lab_col, 2 if over_now else 1)
     T(clock, 1145, r1 + 100, 1.6, c_col, 4)
-    note = {G.READY: "press START GAME", G.RUNNING: "left", G.OVERTIME: "over time",
+    note = {G.READY: "press START GAME", G.ARMED: "waiting", G.RUNNING: "left", G.OVERTIME: "over time",
             G.FINISHED: f"final - {game.elapsed(now):.1f} s" if game is not None else ""}[g_state]
     T(note, 1165 + tw(clock, 1.6, 4), r1 + 100, 0.6, DIM)
-    if g_state == G.READY:
+    if g_state in (G.READY, G.ARMED):
         frac, b_col = 1.0, ACCENT
     elif over_now or (g_state == G.FINISHED and game.remaining(now) < 0):
         frac, b_col = 1.0, THM["over"]
@@ -653,8 +718,9 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
         frac, b_col = game.remaining(now) / game.duration, c_col if g_state == G.RUNNING else DIM
     bar(1145, 1600, r1 + 112, r1 + 120, frac, b_col)
     active = g_state in (G.RUNNING, G.OVERTIME)
-    GAME_BTN = button(1630, r1 + 26, 1855, r1 + 106, "END GAME  (g)" if active else "START GAME  (g)",
-                      THM["over"] if active else ACCENT, s=0.62)
+    b_txt = "END GAME  (g)" if active else ("CANCEL  (g)" if g_state == G.ARMED else "START GAME  (g)")
+    GAME_BTN = button(1630, r1 + 26, 1855, r1 + 106, b_txt,
+                      THM["over"] if active else (DIM if g_state == G.ARMED else ACCENT), s=0.62)
 
     # ---- row 2 left: live value (acceleration only; braking = the word, deadband = CRUISING / STOPPED),
     # level chip, peak / duration (acceleration only), two-sided bar
@@ -902,12 +968,13 @@ def render_data(kin, info=None, reset_pressed=False, size=None, events=None, dow
     return img
 
 
-def render(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), reset_pressed=False, size=None):
+def render(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), reset_pressed=False, size=None,
+           popup=None):
     """Full-screen map + small telemetry panel bottom-right. Sets RESET_BTN (screen px)."""
     global RESET_BTN, DOWNLOAD_BTN, GAME_BTN
     DOWNLOAD_BTN = GAME_BTN = (0, 0, 0, 0)   # no event log / game timer here
     size = tuple(size or C.DASHBOARD_SIZE)
-    img = render_map(kin, track, info, trail_px, frame_size, size)
+    img = render_map(kin, track, info, trail_px, frame_size, size, popup)
     W, H = size
     ui = max(0.6, min(2.0, H / 1080))
     panel, (bx, by, bw, bh) = _panel(kin, info, reset_pressed)

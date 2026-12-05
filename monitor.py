@@ -1,6 +1,7 @@
 """Main loop: python monitor.py
 
-Keys: g = START GAME / END GAME (data view game timer, GAME_TIME_S) | r = reset stats
+Keys: g = START GAME / END GAME (data view game timer, GAME_TIME_S; the game also ends when the car reaches
+FINISH, see fusion/finish.py) | r = reset stats
 | d = save this game's events + score as CSV (EVENT_EXPORT_DIR, default Downloads)
 | f = full screen <-> windows | v = switch view in full screen (camera -> dashboard -> map -> data)
 | m = map view in full screen | q / Esc = quit.
@@ -29,11 +30,12 @@ import config as C
 import dashboard
 import score
 from events import EventDetector, camera_turn, event_label, export_csv, export_dir, is_moving, is_stationary
-from game import GameTimer
+from finish import FINISHED, LEFT_START, FinishWatcher
+from game import BY_BUTTON, BY_FINISH, GameTimer
 from imu_reader import ImuReader, stamp
 from imu_state import ImuState
 from kinematics import Kinematics, IMU, STRAIGHT, marker_facing
-from track import Track, draw_track
+from track import Track, draw_track, game_points
 from tracker import MarkerTracker, draw_detection
 
 CSV_HEADER = ["time_s", "x_px", "y_px", "x_cm", "y_cm", "speed_cms", "accel_cms2",
@@ -74,6 +76,8 @@ class Monitor:
         self.events = EventDetector(os.path.join(C.IMU_LOG_DIR, f"events_{datetime.now():%Y%m%d_%H%M%S}.csv"))
         self.events.counting = False   # events count only during a game (START GAME)
         self.game = GameTimer()
+        self.finish = FinishWatcher()  # START left / FINISH reached (camera position)
+        self._popup = None             # (FINISH! card dict, perf_counter() until) on the map
         self._imu_connected = False
         self._imu_csv_file = self._imu_csv = None
         self._last_turn = STRAIGHT
@@ -90,24 +94,65 @@ class Monitor:
 
     def toggle_game(self):
         """START GAME / END GAME (button / key g). START clears the counts, table and score and opens a CSV for
-        this game; END finishes the events in progress (counted) and freezes the time and score."""
+        this game (GAME_AUTO_START: arms it, the timer starts when the car leaves START); END finishes the events
+        in progress (counted) and freezes the time and score. While only armed, END cancels."""
         now = time.perf_counter()
         g = self.game
         if g.active(now):
-            g.end(now)
-            for e in self.events.end_game():
-                print(f"EVENT {e.start}  {event_label(e)} {e.level}  peak {e.peak:.0f} cm/s2  {e.duration:.1f} s")
-            sc = score.for_game(g, self.events, now)
-            total = "--" if sc.total is None else sc.total
-            parts = ", ".join(f"{c.name.lower()} {'--' if c.kept is None else c.kept}/{c.available}" for c in sc.categories)
-            print(f"[{stamp()}] GAME #{g.number} ended at {g.clock(now)} ({g.elapsed(now):.1f} s) - "
-                  f"score {total}/{sc.available} ({parts})")
+            self._end_game(now, BY_BUTTON)
+        elif g.armed:
+            g.cancel()
+            print(f"[{stamp()}] Game cancelled before the start.")
         else:
-            g.start(now)
-            g.sensor = self._imu_connected
-            self.events.start_game(os.path.join(C.IMU_LOG_DIR,
-                                                f"events_{datetime.now():%Y%m%d_%H%M%S}_game{g.number}.csv"))
-            print(f"[{stamp()}] GAME #{g.number} started - {C.GAME_TIME_S:g} s")
+            start, finish, radius = game_points(self.track)
+            self.finish.arm(start, finish, radius, bool(self.track is not None and self.track.closed))
+            self._popup = None
+            if C.GAME_AUTO_START and start is not None:
+                g.arm()
+                g.sensor = self._imu_connected
+                print(f"[{stamp()}] GAME #{g.number} armed - the timer starts when the car leaves START")
+            else:
+                self._begin_game(now)
+
+    def _begin_game(self, now):
+        """The timer starts: count events from now on."""
+        g = self.game
+        g.start(now)
+        g.sensor = g.sensor or self._imu_connected
+        self.events.start_game(os.path.join(C.IMU_LOG_DIR,
+                                            f"events_{datetime.now():%Y%m%d_%H%M%S}_game{g.number}.csv"))
+        print(f"[{stamp()}] GAME #{g.number} started - {C.GAME_TIME_S:g} s")
+
+    def _end_game(self, now, reason):
+        """END GAME (button) or FINISH reached: freeze time and score, count the events in progress."""
+        g = self.game
+        g.end(now, reason)
+        for e in self.events.end_game():
+            print(f"EVENT {e.start}  {event_label(e)} {e.level}  peak {e.peak:.0f} cm/s2  {e.duration:.1f} s")
+        sc = score.for_game(g, self.events, now)
+        total = "--" if sc.total is None else sc.total
+        if reason == BY_FINISH:
+            print(f"[{stamp()}] GAME #{g.number} finished at FINISH  time {g.clock(now)}  score {total}")
+            self._popup = (dict(time=g.clock(now), over=g.remaining(now) < 0, score=total, available=sc.available),
+                           now + C.FINISH_POPUP_S)
+        else:
+            parts = ", ".join(f"{c.name.lower()} {'--' if c.kept is None else c.kept}/{c.available}"
+                              for c in sc.categories)
+            print(f"[{stamp()}] GAME #{g.number} ended (button) at {g.clock(now)} ({g.elapsed(now):.1f} s) - "
+                  f"score {total}/{sc.available} ({parts})")
+
+    def _check_finish(self, info, now=None):
+        """Per camera frame while armed / running: leaving START (auto start) and reaching FINISH (marker seen)."""
+        now = time.perf_counter() if now is None else now
+        g = self.game
+        if not (g.armed or g.active(now)):
+            return
+        k = self.kin
+        r = self.finish.update(k.pos_px, k.scale, k.distance, info["progress_pct"] if info is not None else None)
+        if r == LEFT_START and g.armed:
+            self._begin_game(now)
+        elif r == FINISHED and g.active(now):
+            self._end_game(now, BY_FINISH)
 
     def export_events(self):
         """DOWNLOAD CSV (button / key d): every event since the last reset -> EVENT_EXPORT_DIR, written
@@ -120,8 +165,9 @@ class Monitor:
             self._dl_flash_until = now + 0.3
             try:
                 g = getattr(self, "game", None)
+                ended = None if g is None or not g.number else (g.end_reason or "running")
                 n, path = export_csv(self.events, export_dir(), score=score.for_game(g, self.events, now),
-                                     game=g.number if g is not None and g.number else None)
+                                     game=g.number if g is not None and g.number else None, ended=ended)
                 msg, ok = f"Saved {n} event{'s' if n != 1 else ''} -> {path}", True
             except Exception as e:   # e.g. folder not writable: report it, keep running
                 reason = getattr(e, "strerror", None) or str(e) or type(e).__name__
@@ -224,8 +270,9 @@ class Monitor:
         pressed = now < self._flash_until
         dl = now < self._dl_flash_until
         toast = self._toast[:2] if self._toast and now < self._toast[2] else None
+        popup = self._popup[0] if self._popup and now < self._popup[1] else None   # FINISH! card on the map
         dash = lambda win: dashboard.render(self.kin, self.track, info, self.trail, self.frame_size, pressed,
-                                            self._win_size(win))
+                                            self._win_size(win), popup)
         if self.fullscreen:
             if self.view == "camera":
                 cv2.putText(frame, "v: next view   f: windows   r: reset   q: quit", (10, frame.shape[0] - 12),
@@ -240,12 +287,12 @@ class Monitor:
                 self._disp = (1.0, 0, 0)
             else:
                 out = dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
-                                           self._win_size(FULL_WIN))
+                                           self._win_size(FULL_WIN), popup)
             cv2.imshow(FULL_WIN, out)
         elif C.SEPARATE_DATA_WINDOW:
             cv2.imshow(CAM_WIN, self._fit(CAM_WIN, frame)[0])
             cv2.imshow(MAP_WIN, dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
-                                                     self._win_size(MAP_WIN)))
+                                                     self._win_size(MAP_WIN), popup))
             cv2.imshow(DATA_WIN, dashboard.render_data(self.kin, info, pressed,
                                                        self._win_size(DATA_WIN, (100, 100), (540, 621)),
                                                        self.events, dl, toast, self.game, now))
@@ -257,7 +304,7 @@ class Monitor:
                 self._disp = (1.0, 0, 0)
             if self.show_map:
                 cv2.imshow(MAP_WIN, dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
-                                                         (960, 540)))
+                                                         (960, 540), popup))
 
     # ------------------------------------------------------------ per-frame logic (no camera needed)
     def process(self, frame, t):
@@ -274,6 +321,7 @@ class Monitor:
                 info = self.track.project(det.center, self.kin.scale)
         else:
             self.kin.update_lost(t)
+        self._check_finish(info)   # game: left START / reached FINISH (camera position only)
         self._draw_camera(frame, det, info)
         self._log_csv(t, det, info)
         self._print(t, info)
@@ -368,7 +416,7 @@ class Monitor:
     def _draw_camera(self, frame, det, info):
         if self.track is not None:
             corridor = C.OFF_TRACK_CM / self.kin.scale if self.kin.scale else None
-            draw_track(frame, self.track, corridor)
+            draw_track(frame, self.track, corridor, cm_per_px=self.kin.scale)
         draw_detection(frame, det)
         k = self.kin
         spd = f"{k.speed:.1f}" if k.pos_px is not None else "--"  # camera speed is unknown while lost
