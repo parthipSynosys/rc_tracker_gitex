@@ -3,6 +3,7 @@ Fed one reading at a time by monitor.py.
 
 Reliable:
 - forward acceleration (accelerometer, axis IMU_FORWARD_AXIS) -> ACCELERATING / BRAKING / CRUISING
+- sideways acceleration (the horizontal axis that is neither forward nor yaw) -> cornering events
 - turn rate (gyroscope, axis IMU_YAW_AXIS)                    -> turning LEFT / RIGHT / STRAIGHT
 - moving or standing still (vibration + rotation)             -> moving
 Estimates (they drift, so they are labelled "est." on the dashboard):
@@ -20,6 +21,13 @@ from kinematics import CRUISING, STRAIGHT, next_motion, next_turn
 _AXES = {"x": (1, 4), "y": (2, 5), "z": (3, 6)}  # index into Sample for (accel, gyro)
 
 
+def side_axis(forward=None, yaw=None):
+    """The remaining horizontal axis: neither IMU_FORWARD_AXIS nor IMU_YAW_AXIS (None if they clash)."""
+    forward, yaw = forward or C.IMU_FORWARD_AXIS, yaw or C.IMU_YAW_AXIS
+    rest = [a for a in "xyz" if a not in (forward, yaw)]
+    return rest[0] if len(rest) == 1 else None
+
+
 class ImuState:
     def __init__(self):
         self.reset()
@@ -27,12 +35,18 @@ class ImuState:
     def reset(self):
         self.t = None          # device time of the last reading (s)
         self.accel = 0.0       # smoothed forward acceleration, cm/s^2 (+ = speeding up)
+        self.raw = 0.0         # last unsmoothed forward acceleration, cm/s^2 (glitch filter in events.py)
+        self.side = 0.0        # smoothed sideways acceleration, cm/s^2 (sign depends on mounting; events use |side|)
+        self.side_raw = 0.0    # last unsmoothed sideways acceleration, cm/s^2
         self.yaw_rate = 0.0    # smoothed turn rate, deg/s (+ = turning left)
         self.motion = CRUISING
         self.turn = STRAIGHT
         self.samples = 0
         self.moving = False
+        self.still = False     # no motor vibration for IMU_STILL_S (vibration only: offsets / gyro bias can't fake it)
+        self._calm_since = None
         self._win = deque()    # (t, forward cm/s^2) for the vibration check
+        self._times = deque()  # reading times of the last 2 s, for the readings-per-second rate
         self._still_since = None
         self.reset_estimates()
 
@@ -47,20 +61,37 @@ class ImuState:
         """Enough readings for the smoothed values to be meaningful."""
         return self.samples >= C.IMU_MIN_SAMPLES
 
+    @property
+    def rate(self):
+        """Readings per second over the last 2 s."""
+        if len(self._times) < 2:
+            return 0.0
+        return (len(self._times) - 1) / max(self._times[-1] - self._times[0], 1e-3)
+
     def feed(self, s):
         """Feed one imu_reader.Sample (applies the mounting settings from config.py)."""
         fwd = s[_AXES[C.IMU_FORWARD_AXIS][0]] * C.IMU_FORWARD_SIGN
         yaw = s[_AXES[C.IMU_YAW_AXIS][1]] * C.IMU_YAW_SIGN
-        self.update(s.t_dev, fwd, yaw)
+        sa = side_axis()
+        side = s[_AXES[sa][0]] if sa else 0.0
+        self.update(s.t_dev, fwd, yaw, side)
 
-    def update(self, t, forward_ms2, yaw_dps):
-        """t in seconds (device clock), forward acceleration in m/s^2, turn rate in deg/s (left +)."""
+    def update(self, t, forward_ms2, yaw_dps, side_ms2=0.0):
+        """t in seconds (device clock), forward / sideways acceleration in m/s^2, turn rate in deg/s (left +)."""
         a = forward_ms2 * 100.0  # m/s^2 -> cm/s^2, same unit as the camera values
+        self.raw = a
+        self.side_raw = side_ms2 * 100.0
+        if self._times and t < self._times[-1]:  # device clock restarted
+            self._times.clear()
+        self._times.append(t)
+        while t - self._times[0] > 2.0:
+            self._times.popleft()
         dt = None if self.t is None else t - self.t
         if dt is None or not 0 < dt < 0.5:  # first reading, or the ESP32 restarted / data gap:
             dt = 0.01                       # count it as one normal 100 Hz step (no jump from one bump)
         k = 1 - math.exp(-dt / C.IMU_FILTER_S)
         self.accel += k * (a - self.accel)
+        self.side += k * (self.side_raw - self.side)
         self.yaw_rate += k * (yaw_dps - self.yaw_rate)
         self.t = t
         self.samples += 1
@@ -70,7 +101,9 @@ class ImuState:
         self._update_estimates(dt, a, yaw_dps)
 
     def _update_moving(self, t, a):
-        """Moving = motor vibration, a clear push or a rotation; still = calm for IMU_STILL_S."""
+        """Moving = motor vibration, a clear push or a rotation; not moving = calm for IMU_STILL_S.
+        `still` is the stricter check that gates events / re-zeroing: no vibration for IMU_STILL_S. A constant
+        offset (tilt, gyro bias) does not vibrate, so it can't keep the car from counting as still."""
         self._win.append((t, a))
         while self._win and t - self._win[0][0] > C.IMU_MOVING_WINDOW_S:
             self._win.popleft()
@@ -79,7 +112,15 @@ class ImuState:
         if n >= 5:
             m = sum(v for _, v in self._win) / n
             std = math.sqrt(sum((v - m) ** 2 for _, v in self._win) / n)
-        active = (std > C.IMU_MOVING_STD or abs(self.accel) > C.IMU_ACCEL_THRESHOLD
+        vibrating = std > C.IMU_MOVING_STD
+        if vibrating:
+            self.still, self._calm_since = False, None
+        else:
+            if self._calm_since is None:
+                self._calm_since = t
+            if t - self._calm_since >= C.IMU_STILL_S:
+                self.still = True
+        active = (vibrating or abs(self.accel) > C.IMU_ACCEL_THRESHOLD
                   or abs(self.yaw_rate) > C.IMU_MOVING_GYRO_DPS)
         if active:
             self.moving, self._still_since = True, None

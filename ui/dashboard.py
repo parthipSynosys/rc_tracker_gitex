@@ -14,7 +14,8 @@ import numpy as np
 import config as C
 import city_map
 import dubai_map
-from kinematics import ACCELERATING, IMU, LEFT, NO_SIGNAL, RIGHT, STRAIGHT
+from events import CORNER, LEFT, event_label
+from kinematics import ACCELERATING, IMU, LEFT, RIGHT, STRAIGHT
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 AA = cv2.LINE_AA
@@ -240,7 +241,7 @@ def _title(img, kin, ui):
     roi[:] = cv2.addWeighted(np.full_like(roi, PANEL_BG), 0.8, roi, 0.2, 0)
     put(img, "DUBAI", (x + 16 * ui, y + 32 * ui), 0.9 * ui, TEXT, max(1, int(2 * ui)))
     put(img, C.MAP_LABEL, (x + 16 * ui, y + 56 * ui), 0.45 * ui, DIM, 1)
-    live = kin.state != NO_SIGNAL
+    live = kin.pos_px is not None  # camera sees the marker
     blink = live and int(time.perf_counter() * 2) % 2 == 0
     cv2.circle(img, (int(x + w - 70 * ui), int(y + 26 * ui)), int(6 * ui),
                (60, 60, 255) if blink else ((40, 40, 140) if live else (90, 90, 90)), -1, AA)
@@ -260,13 +261,14 @@ def _panel(kin, info, pressed):
 
     cv2.circle(p, (22, 29), 7, col, -1, AA)
     put(p, kin.state, (36, 35), 0.6, TEXT, 2)
-    if info is not None and kin.state != NO_SIGNAL:
+    seen = kin.pos_px is not None  # camera-only values are unknown while the marker is lost
+    if info is not None and seen:
         ok = info["on_track"]
         put(p, "ON TRACK" if ok else "OFF TRACK", (PW - 16, 35), 0.5, (90, 210, 90) if ok else (70, 70, 245), 2, "r")
     else:
-        put(p, "NO TRACK" if info is None else "", (PW - 16, 35), 0.5, DIM, 1, "r")
+        put(p, "NO TRACK" if seen else "MARKER LOST", (PW - 16, 35), 0.5, DIM, 1, "r")
 
-    spd = f"{kin.speed:.1f}"
+    spd = f"{kin.speed:.1f}" if seen else "--"
     put(p, spd, (16, 96), 1.8, TEXT, 3)
     (tw, _), _ = cv2.getTextSize(spd, FONT, 1.8, 3)
     put(p, "cm/s", (24 + tw, 96), 0.6, DIM, 1)
@@ -312,7 +314,7 @@ def _panel(kin, info, pressed):
             cv2.polylines(p, [np.array(pts, np.int32)], False, ACCENT, 2, AA)
     put(p, f"speed {C.GRAPH_SECONDS:.0f}s", (gx0 + 5, gy0 + 13), 0.35, DIM)
 
-    on = info is not None and kin.state != NO_SIGNAL
+    on = info is not None and seen
     stats = (
         ("DISTANCE", f"{kin.distance / 100:.2f} m"),
         ("MAX SPEED", f"{kin.max_speed:.1f}"),
@@ -362,12 +364,31 @@ def _sensor_section(p, kin, y0):
 
 CARD = (32, 30, 28)
 CARD_EDGE = (58, 56, 54)
-GREEN = (90, 210, 90)
-RED = (70, 70, 245)
 
 
-def _render_data_wide(kin, info, pressed, W, H):
-    """Full-screen data layout, drawn directly at the window size (sharp at any resolution).
+def _type_color(kind):
+    return C.EVENT_COLORS[kind if kind in ("ACCEL", "CORNER") else "BRAKE"]
+
+
+def _accel_text(a):
+    """Signed accel -> ("BRAKE 86" red / "ACCEL 72" green). No minus signs on screen."""
+    return (f"ACCEL {abs(a):.0f}", _type_color("ACCEL")) if a >= 0 else (f"BRAKE {abs(a):.0f}", _type_color("BRAKE"))
+
+
+def _mix(col, k, base=CARD):
+    """col blended into the card background (k = 0..1)."""
+    return tuple(int(c * k + b * (1 - k)) for c, b in zip(col, base))
+
+
+def _levels(kind):
+    """(normal, medium, hard) start thresholds of one event type, from config."""
+    if kind == "ACCEL":
+        return C.ACCEL_NORMAL_MIN, C.ACCEL_MEDIUM_MIN, C.ACCEL_HARD_MIN
+    return C.BRAKE_NORMAL_MIN, C.BRAKE_MEDIUM_MIN, C.BRAKE_HARD_MIN
+
+
+def _render_data_wide(kin, info, pressed, W, H, events=None):
+    """Full-screen data layout (acceleration / braking events), drawn directly at the window size.
     Designed on a 1920x1080 grid and scaled to fit. Sets RESET_BTN (window px)."""
     global RESET_BTN
     img = np.full((H, W, 3), BG, np.uint8)
@@ -383,151 +404,257 @@ def _render_data_wide(kin, info, pressed, W, H):
     def T(text, x, y, s, col=TEXT, th=1, anchor="l"):
         put(img, text, (X(x), Y(y)), s * u, col, max(1, int(round(th * u))), anchor)
 
+    def tw(text, s, th=1):  # text width in 1080p-grid units
+        return cv2.getTextSize(text, FONT, s * u, max(1, int(round(th * u))))[0][0] / u
+
+    def rect(x0, y0, x1, y1, col, fill=-1):
+        cv2.rectangle(img, (X(x0), Y(y0)), (X(x1), Y(y1)), col, fill)
+
     def card(x, y, w, h, col=CARD, edge=CARD_EDGE):
-        cv2.rectangle(img, (X(x), Y(y)), (X(x + w), Y(y + h)), col, -1)
-        cv2.rectangle(img, (X(x), Y(y)), (X(x + w), Y(y + h)), edge, max(1, int(u)))
+        rect(x, y, x + w, y + h, col)
+        rect(x, y, x + w, y + h, edge, max(1, int(u)))
 
-    def lamp(x, y, r, on, con, coff):
-        cv2.circle(img, (X(x), Y(y)), max(2, int(r * u)), con if on else coff, -1, AA)
-        cv2.circle(img, (X(x), Y(y)), max(2, int(r * u)), DIM, max(1, int(2 * u)), AA)
+    def chip(text, x, y, col, s=0.6, anchor="l", w=None):  # filled label, y = text baseline; returns its width
+        w = w or tw(text, s, 2) + 24
+        x0 = x - w if anchor == "r" else x
+        rect(x0, y - 34 * s - 6, x0 + w, y + 12 * s + 4, col)
+        T(text, x0 + 12, y, s, (20, 20, 20), 2)
+        return w
 
-    state_col = C.STATE_COLORS.get(kin.state, DIM)
+    def dot(x, y, r, col):
+        cv2.circle(img, (X(x), Y(y)), max(2, int(r * u)), col, -1, AA)
+
+    def hline(x0, x1, y):
+        cv2.line(img, (X(x0), Y(y)), (X(x1), Y(y)), CARD_EDGE, max(1, int(u)))
+
     imu = kin.imu if kin.sensor_ok else None
-    tracking = info is not None and kin.state != NO_SIGNAL
+    live = imu is not None and events is not None
+    seen = kin.pos_px is not None
+    lvl_col = C.EVENT_COLORS
+    acc_col, brk_col, lost_col = _type_color("ACCEL"), _type_color("BRAKE"), lvl_col["MEDIUM"]
+    cor_col = _type_color(CORNER)
+    ongoing = events.ongoing if live else None
+    corner = events.corner if live else None
 
-    # ---- row 1: state | route | motion source
-    card(40, 40, 840, 110)
-    cv2.rectangle(img, (X(40), Y(40)), (X(54), Y(150)), state_col, -1)
-    lamp(110, 95, 22, True, state_col, state_col)
-    T(kin.state, 150, 117, 1.9, TEXT, 4)
-    card(900, 40, 480, 110)
-    T("ROUTE", 930, 80, 0.75, DIM)
-    if tracking:
-        ok = info["on_track"]
-        T("ON TRACK" if ok else "OFF TRACK", 930, 128, 1.3, GREEN if ok else RED, 3)
+    # ---- row 1: state + level chip | speed (camera) | sensor   (cornering has priority in the state card)
+    if corner:
+        state = "CORNERING"
+    elif ongoing:
+        state = "ACCELERATING" if ongoing.kind == "ACCEL" else "BRAKING"
     else:
-        T("NO TRACK" if info is None else "--", 930, 128, 1.3, DIM, 2)
-    card(1400, 40, 480, 110)
-    T("MOTION DATA FROM", 1430, 80, 0.75, DIM)
-    if kin.source != IMU:
-        src, src_col = "CAMERA", TEXT
+        state = kin.state
+    state_col = {"ACCELERATING": acc_col, "BRAKING": brk_col, "CORNERING": cor_col}.get(
+        state, C.STATE_COLORS.get(state, DIM))
+    card(40, 40, 660, 110)
+    rect(40, 40, 54, 150, state_col)
+    dot(98, 95, 18, state_col)
+    T(state, 130, 112, 1.3, TEXT, 4)
+    if corner:
+        w = chip(corner.level, 680, 108, lvl_col[corner.level], 0.75, "r")
+        T(corner.direction, 665 - w, 108, 0.75, TEXT, 2, "r")
+    elif ongoing:
+        chip(ongoing.level, 680, 108, lvl_col[ongoing.level], 0.75, "r")
+
+    card(720, 40, 380, 110)
+    T("SPEED  (camera)", 745, 76, 0.65, DIM)
+    spd = f"{kin.speed:.1f}" if seen else "--"
+    T(spd, 745, 132, 1.5, TEXT, 3)
+    T("cm/s", 760 + tw(spd, 1.5, 3), 132, 0.7, DIM)
+    if not seen:
+        T("MARKER LOST", 1075, 76, 0.6, lost_col, 2, "r")
+
+    card(1120, 40, 760, 110)
+    T("SENSOR  (MPU-6050)", 1145, 76, 0.65, DIM)
+    if imu and events is not None and events.offset_warning:  # standing still but reading motion
+        T("SENSOR OFFSET - re-zeroing", 1145, 130, 1.05, C.STATE_COLORS["NO SENSOR"], 3)
+        T(f"{imu.rate:.0f} readings/s  -  events paused", 1855, 76, 0.6, DIM, 1, "r")
     elif imu:
-        src, src_col = "SENSOR", GREEN
+        T("CONNECTED", 1145, 132, 1.3, acc_col, 3)
+        T(f"{imu.rate:.0f} readings/s", 1855, 132, 0.9, TEXT, 2, "r")
+        if events is not None and events.glitches:
+            T(f"{events.glitches} spikes ignored", 1855, 76, 0.6, DIM, 1, "r")
+    elif kin.source != IMU:
+        T("CAMERA MODE", 1145, 132, 1.3, TEXT, 3)
+        T("events need the sensor", 1855, 132, 0.7, DIM, 1, "r")
     else:
-        src, src_col = "NO SENSOR", C.STATE_COLORS["NO SENSOR"]
-    T(src, 1430, 128, 1.3, src_col, 3)
+        T("NOT CONNECTED", 1145, 132, 1.3, C.STATE_COLORS["NO SENSOR"], 3)
 
-    # ---- row 2: speed | controls | graphs
-    card(40, 170, 840, 390)
-    T("SPEED", 70, 215, 0.8, DIM)
-    spd = f"{kin.speed:.1f}"
-    T(spd, 70, 400, 5.2, TEXT, 10)
-    (tw, _), _ = cv2.getTextSize(spd, FONT, 5.2, 10)
-    T("cm/s", 90 + tw, 400, 1.2, DIM, 2)
-    T(f"acceleration {kin.accel:+.1f} cm/s2", 70, 470, 0.85, src_col if kin.source == IMU else DIM, 1)
-    bx0, by0, bx1, by1 = 70, 492, 850, 524
-    cv2.rectangle(img, (X(bx0), Y(by0)), (X(bx1), Y(by1)), (48, 46, 44), -1)
-    frac = max(-1.0, min(1.0, kin.accel / C.ACCEL_BAR_MAX))
-    mid = (bx0 + bx1) / 2
-    end = mid + frac * (bx1 - bx0) / 2
-    if frac:
-        cv2.rectangle(img, (X(min(mid, end)), Y(by0)), (X(max(mid, end)), Y(by1)),
-                      (0, 200, 0) if frac > 0 else (40, 40, 230), -1)
-    cv2.line(img, (X(mid), Y(by0 - 8)), (X(mid), Y(by1 + 8)), TEXT, max(1, int(2 * u)))
-    T("THROTTLE", bx1, 548, 0.6, DIM, 1, "r")
-
-    card(900, 170, 480, 390)
-    T("CONTROLS", 930, 215, 0.8, DIM)
-    turning = kin.turn in (LEFT, RIGHT)
-    rows = (("THROTTLE", kin.state == ACCELERATING, (0, 210, 0), (0, 60, 0)),
-            (f"TURN {kin.turn}" if turning else "TURN", turning, C.TURN_COLOR, (0, 50, 70)))
-    for i, (lab, on, con, coff) in enumerate(rows):
-        cy = 285 + i * 95
-        lamp(965, cy, 30, on, con, coff)
-        T(lab, 1015, cy + 14, 1.15, TEXT if on else DIM, 2 if on else 1)
-    for side, cx in ((LEFT, 1255), (RIGHT, 1325)):  # turn arrows
-        d = -1 if side == LEFT else 1
-        pts = np.array([[X(cx + d * 30), Y(475)], [X(cx - d * 20), Y(445)], [X(cx - d * 20), Y(505)]], np.int32)
-        cv2.fillPoly(img, [pts], C.TURN_COLOR if kin.turn == side else (60, 58, 56), AA)
-
-    card(1400, 170, 480, 390)
-    hist = list(kin.history)
-    t_end = kin.t_last if kin.t_last is not None else (hist[-1][0] if hist else 0.0)
-    t_start = t_end - C.GRAPH_SECONDS
-    hist = [r for r in hist if r[0] >= t_start]
-    for (gy0, gy1, idx, label) in ((230, 370, 1, f"SPEED  last {C.GRAPH_SECONDS:.0f}s"),
-                                   (420, 540, 2, "ACCELERATION")):
-        gx0, gx1 = 1425, 1855
-        T(label, gx0, gy0 - 12, 0.65, DIM)
-        cv2.rectangle(img, (X(gx0), Y(gy0)), (X(gx1), Y(gy1)), (40, 38, 36), -1)
-        if len(hist) < 2:
-            continue
-        vals = [r[idx] for r in hist]
-        if idx == 1:
-            hi, lo = max(vals + [20.0]) * 1.15, 0.0
-        else:
-            hi = max([abs(v) for v in vals] + [C.ACCEL_BAR_MAX * 0.5]) * 1.15
-            lo = -hi
-            zy = gy1 - (0 - lo) / (hi - lo) * (gy1 - gy0)
-            cv2.line(img, (X(gx0), Y(zy)), (X(gx1), Y(zy)), (80, 78, 76), 1)
-        pts = [(X(gx0 + (r[0] - t_start) / C.GRAPH_SECONDS * (gx1 - gx0)),
-                Y(gy1 - (r[idx] - lo) / (hi - lo) * (gy1 - gy0))) for r in hist]
-        if idx == 1:
-            fill = np.array(pts + [(pts[-1][0], Y(gy1)), (pts[0][0], Y(gy1))], np.int32)
-            cv2.fillPoly(img, [fill], (90, 64, 22), AA)
-        cv2.polylines(img, [np.array(pts, np.int32)], False, ACCENT if idx == 1 else (60, 200, 230),
-                      max(1, int(3 * u)), AA)
-
-    # ---- row 3: stats
-    stats = (
-        ("DISTANCE", f"{kin.distance / 100:.2f} m"),
-        ("MAX SPEED", f"{kin.max_speed:.1f} cm/s"),
-        ("TIME", _fmt_time(kin.elapsed)),
-        ("DEVIATION", f"{info['dist_cm']:.1f} cm" if tracking else "--"),
-        ("PROGRESS", f"{info['progress_pct']:.0f}%" if tracking else "--"),
-    )
-    for i, (k, v) in enumerate(stats):
-        x = 40 + i * 372
-        card(x, 580, 352, 150)
-        T(k, x + 24, 625, 0.75, DIM)
-        T(v, x + 24, 700, 1.5, TEXT, 3)
-
-    # ---- row 4: sensor | reset
-    card(40, 750, 1420, 290)
-    T("SENSOR  (MPU-6050)", 70, 795, 0.95, GREEN if imu else C.STATE_COLORS["NO SENSOR"], 2)
-    T("CONNECTED   (est. = estimate)" if imu else "NOT CONNECTED", 1430, 795, 0.7,
-      DIM if imu else C.STATE_COLORS["NO SENSOR"], 1, "r")
-    if imu:
-        items = (("MOVING", "YES" if imu.moving else "NO"),
-                 ("TURNING", imu.turn if imu.turn != STRAIGHT else "NO"),
-                 ("ANGLE (est.)", f"{imu.heading:+.0f} deg"),
-                 ("ACCEL", f"{imu.accel:+.0f} cm/s2"),
-                 ("SPEED (est.)", f"{imu.speed:.1f} cm/s"),
-                 ("DISTANCE (est.)", f"{imu.distance / 100:.2f} m"))
+    # ---- row 2 left: live value, level chip, peak / duration, two-sided bar
+    if live:
+        accel, a_src = events.accel, "sensor"
+    elif kin.source != IMU and seen:
+        accel, a_src = kin.accel, "camera"
     else:
-        items = tuple((k, "--") for k in ("MOVING", "TURNING", "ANGLE (est.)", "ACCEL", "SPEED (est.)",
-                                          "DISTANCE (est.)"))
-    for i, (k, v) in enumerate(items):
-        x = 70 + (i % 3) * 460
-        y = 860 + (i // 3) * 100
-        T(k, x, y, 0.7, DIM)
-        T(v, x, y + 48, 1.3, TEXT, 2)
+        accel, a_src = None, None
+    card(40, 170, 660, 390)
+    T("ACCELERATION / BRAKING" + (f"  ({a_src})" if a_src else ""), 70, 215, 0.7, DIM)
+    if accel is None:
+        T("--", 70, 330, 2.8, DIM, 6)
+    else:
+        txt, col = _accel_text(accel)
+        T(txt, 70, 330, 2.4, col, 6)
+        T("cm/s2", 85 + tw(txt, 2.4, 6), 330, 0.8, DIM)
+    if ongoing:
+        w = chip(ongoing.level, 70, 392, lvl_col[ongoing.level], 0.65)
+        T(f"peak this event {ongoing.peak:.0f}   /   {ongoing.elapsed:.1f} s so far", 90 + w, 392, 0.65, TEXT)
+    elif accel is not None:
+        T("no event", 70, 392, 0.65, DIM)
+    bm = max(C.ACCEL_BAR_MAX, C.ACCEL_HARD_MIN * 1.5, C.BRAKE_HARD_MIN * 1.5)  # cm/s^2 at each end
+    bx0, bx1, by0, by1 = 70, 670, 455, 490
+    mid, half = (bx0 + bx1) / 2, (bx1 - bx0) / 2
+    rect(bx0, by0, bx1, by1, (48, 46, 44))
+    for kind, side in (("BRAKE", -1), ("ACCEL", 1)):  # faint level zones, same on both sides
+        n, m, h = _levels(kind)
+        for lo, hi, lv in ((n, m, "NORMAL"), (m, h, "MEDIUM"), (h, bm, "HARD")):
+            xa, xb = mid + side * min(lo, bm) / bm * half, mid + side * min(hi, bm) / bm * half
+            rect(min(xa, xb), by0, max(xa, xb), by1, _mix(lvl_col[lv], 0.22))
+        for v in (n, m, h):
+            x = mid + side * min(v, bm) / bm * half
+            cv2.line(img, (X(x), Y(by1)), (X(x), Y(by1 + 8)), DIM, max(1, int(u)))
+            T(f"{v:g}", x, by1 + 30, 0.5, DIM, 1, "c")
+    if accel:
+        end = mid + max(-1.0, min(1.0, accel / bm)) * half
+        rect(min(mid, end), by0 + 7, max(mid, end), by1 - 7, _accel_text(accel)[1])
+    cv2.line(img, (X(mid), Y(by0 - 10)), (X(mid), Y(by1 + 10)), TEXT, max(1, int(2 * u)))
+    T("BRAKE", bx0, by0 - 14, 0.65, brk_col, 2)
+    T("0", mid, by0 - 16, 0.65, DIM, 1, "c")
+    T("ACCEL", bx1, by0 - 14, 0.65, acc_col, 2, "r")
 
-    rx, ry, rw, rh = 1480, 750, 400, 290
+    # ---- row 2 middle: events this run (ACCEL | BRAKE x Normal / Medium / Hard, Total)
+    card(720, 170, 380, 390)
+    T("EVENTS THIS RUN", 745, 215, 0.7, DIM)
+    T("ACCEL", 960, 262, 0.6, acc_col, 2, "r")
+    T("BRAKE", 1075, 262, 0.6, brk_col, 2, "r")
+    hline(745, 1075, 280)
+    cnt = (lambda k, lv=None: events.count(k, lv)) if events is not None else (lambda k, lv=None: 0)
+    for i, lv in enumerate(("NORMAL", "MEDIUM", "HARD")):
+        y = 330 + i * 55
+        dot(757, y - 10, 9, lvl_col[lv])
+        T(lv.capitalize(), 778, y, 0.7, TEXT)
+        for kind, x in (("ACCEL", 960), ("BRAKE", 1075)):
+            n = cnt(kind, lv)
+            T(str(n), x, y + 2, 1.0, _type_color(kind) if n else DIM, 2, "r")
+    hline(745, 1075, 465)
+    T("Total", 778, 515, 0.75, TEXT, 2)
+    for kind, x in (("ACCEL", 960), ("BRAKE", 1075)):
+        n = cnt(kind)
+        T(str(n), x, 518, 1.3, _type_color(kind) if n else DIM, 3, "r")
+
+    # ---- row 2 right: cornering (live arrow | counts LEFT / RIGHT | last corner)
+    card(1120, 170, 760, 390)
+    T("CORNERING", 1145, 215, 0.7, DIM)
+    off = _mix((90, 88, 86), 0.6)
+    for side, cx in ((-1, 1215), (1, 1385)):  # big arrows, the one of the ongoing corner lit
+        on = corner is not None and (corner.direction == LEFT) == (side < 0)
+        col = lvl_col[corner.level] if on else off
+        L, sh, hh, hl = 70, 17, 48, 60  # half length, half shaft, half head height, head length
+        tip, base = cx + side * L, cx + side * (L - hl)
+        pts = [(cx - side * L, 300 - sh), (base, 300 - sh), (base, 300 - hh), (tip, 300),
+               (base, 300 + hh), (base, 300 + sh), (cx - side * L, 300 + sh)]
+        cv2.fillPoly(img, [np.array([(X(x), Y(y)) for x, y in pts], np.int32)], col, AA)
+    if corner:
+        txt = f"{corner.direction} {corner.angle:.0f} deg"
+        T(txt, 1145, 400, 0.95, TEXT, 2)
+        chip(corner.level, 1160 + tw(txt, 0.95, 2), 398, lvl_col[corner.level], 0.6)
+        T(f"peak {corner.peak:.0f} cm/s2   /   {corner.elapsed:.1f} s", 1145, 440, 0.62, TEXT)
+    else:
+        T("not cornering" if live else "needs the MPU-6050", 1145, 400, 0.85, DIM, 2)
+    # counts: MEDIUM / HARD x LEFT / RIGHT, Total
+    cx0, cl, cr = 1505, 1735, 1855
+    T("LEFT", cl, 262, 0.6, cor_col, 2, "r")
+    T("RIGHT", cr, 262, 0.6, cor_col, 2, "r")
+    hline(cx0, cr, 280)
+    ccnt = (lambda lv=None, d=None: events.corner_count(lv, d)) if events is not None else (lambda lv=None, d=None: 0)
+    for i, lv in enumerate(("MEDIUM", "HARD")):
+        y = 328 + i * 50
+        dot(cx0 + 12, y - 10, 9, lvl_col[lv])
+        T(lv.capitalize(), cx0 + 33, y, 0.7, TEXT)
+        for d, x in (("LEFT", cl), ("RIGHT", cr)):
+            n = ccnt(lv, d)
+            T(str(n), x, y + 2, 1.0, cor_col if n else DIM, 2, "r")
+    hline(cx0, cr, 408)
+    T("Total", cx0 + 33, 448, 0.75, TEXT, 2)
+    for d, x in (("LEFT", cl), ("RIGHT", cr)):
+        n = ccnt(None, d)
+        T(str(n), x, 451, 1.2, cor_col if n else DIM, 3, "r")
+    # last finished corner
+    hline(1145, 1855, 478)
+    T("LAST CORNER", 1145, 525, 0.6, DIM)
+    lc = events.last_corner if events is not None else None
+    if lc:
+        T(f"{lc.start}     {lc.direction} {lc.angle:.0f} deg     {lc.duration:.1f} s", 1320, 525, 0.7, TEXT, 2)
+        chip(lc.level, 1855, 523, lvl_col[lc.level], 0.6, "r")
+    else:
+        T("none yet", 1320, 525, 0.7, DIM)
+
+    # ---- row 3: one event log, newest first
+    lx0, lx1 = 40, 1340
+    card(lx0, 580, lx1 - lx0, 460)
+    T("EVENT LOG  -  acceleration, braking, cornering", 70, 625, 0.7, DIM)
+    T("newest first", lx1 - 25, 625, 0.55, DIM, 1, "r")
+    cx_time, cx_event, cx_level, cx_peak, cx_dur = 70, 300, 740, 960, 1130
+    cols = ((cx_time, "TIME"), (cx_event, "EVENT"), (cx_level, "LEVEL"), (cx_peak, "PEAK  (cm/s2)"),
+            (cx_dur, "DURATION"))
+    for x, lab in cols:
+        T(lab, x, 668, 0.55, DIM)
+    hline(lx0 + 20, lx1 - 20, 684)
+    row0, step, bottom = 724, 40, 1028
+    rows = int((bottom - row0) / step) + 1  # as many as fit
+    log = list(events.events)[:rows] if events is not None else []
+    if not log:
+        T("no events yet" if live else "no sensor data - events need the MPU-6050", 70, row0 + 8, 0.75, DIM)
+    for i, e in enumerate(log):
+        y = row0 + i * step
+        if i == 0:  # newest: highlighted
+            rect(lx0 + 10, y - 28, lx1 - 10, y + 12, (56, 54, 52))
+            rect(lx0 + 10, y - 28, lx0 + 16, y + 12, _type_color(e.kind))
+        elif i % 2:
+            rect(lx0 + 10, y - 28, lx1 - 10, y + 12, (38, 36, 34))
+        bold = 2 if i == 0 else 1
+        T(e.start, cx_time, y, 0.7, TEXT, bold)
+        T(event_label(e), cx_event, y, 0.7, _type_color(e.kind), 2)
+        chip(e.level, cx_level, y, lvl_col[e.level], 0.55, w=tw("MEDIUM", 0.55, 2) + 24)
+        T(f"{e.peak:.0f}", cx_peak, y, 0.7, TEXT, 2)
+        T(f"{e.duration:.1f} s", cx_dur, y, 0.7, TEXT, bold)
+
+    # ---- row 3 right: thresholds (from config) + reset
+    tx0, tx1 = 1360, 1880
+    card(tx0, 580, tx1 - tx0, 325)
+    T("THRESHOLDS  (cm/s2)", tx0 + 25, 625, 0.7, DIM)
+    tc = ((1630, "ACCEL", acc_col), (1745, "BRAKE", brk_col), (tx1 - 25, "CORNER", cor_col))
+    for x, lab, col in tc:
+        T(lab, x, 665, 0.6, col, 2, "r")
+    corner_lv = (None, C.CORNER_MEDIUM_MIN, C.CORNER_HARD_MIN)  # no NORMAL cornering
+    for i, lv in enumerate(("NORMAL", "MEDIUM", "HARD")):
+        y = 708 + i * 40
+        dot(tx0 + 37, y - 9, 9, lvl_col[lv])
+        T(lv.capitalize(), tx0 + 58, y, 0.65, TEXT)
+        T(f"{_levels('ACCEL')[i]:g}+", tc[0][0], y, 0.7, TEXT, 2, "r")
+        T(f"{_levels('BRAKE')[i]:g}+", tc[1][0], y, 0.7, TEXT, 2, "r")
+        cv = corner_lv[i]
+        T("--" if cv is None else f"{cv:g}+", tc[2][0], y, 0.7, DIM if cv is None else TEXT, 2, "r")
+    hline(tx0 + 25, tx1 - 25, 802)
+    T("Min. duration", tx0 + 25, 840, 0.62, DIM)
+    T(f"{C.EVENT_MIN_DURATION_S:g} s", tx1 - 25, 840, 0.7, TEXT, 2, "r")
+    T("Ignored above", tx0 + 25, 880, 0.62, DIM)
+    T(f"{C.EVENT_GLITCH_CM_S2:g}", tx1 - 25, 880, 0.7, TEXT, 2, "r")
+
+    rx, ry, rw, rh = tx0, 925, tx1 - tx0, 115
     card(rx, ry, rw, rh, (60, 60, 230) if pressed else (58, 56, 54), (90, 88, 86))
-    T("RESET STATS", rx + rw / 2, ry + rh / 2 + 8, 1.2, (255, 255, 255), 2, "c")
-    T("click or press r", rx + rw / 2, ry + rh / 2 + 60, 0.65, (200, 200, 200), 1, "c")
+    T("RESET", rx + rw / 2, ry + 60, 1.2, (255, 255, 255), 3, "c")
+    T("click or press r", rx + rw / 2, ry + 95, 0.6, (200, 200, 200), 1, "c")
     RESET_BTN = (X(rx), Y(ry), X(rx + rw) - X(rx), Y(ry + rh) - Y(ry))
     return img
 
 
-def render_data(kin, info=None, reset_pressed=False, size=None):
+def render_data(kin, info=None, reset_pressed=False, size=None, events=None):
     """The telemetry on its own (full-screen data view / separate Data window). Wide windows get the
-    full-screen layout; narrow ones get the compact panel scaled to fit. Sets RESET_BTN (window px)."""
+    full-screen events layout; narrow ones get the compact panel scaled to fit. Sets RESET_BTN (window px).
+    events: fusion/events.EventDetector (None = no event data)."""
     global RESET_BTN
     W, H = tuple(size or (int(PW * 1.5), int(PH * 1.5)))
     if W >= 1.25 * H and W >= 800:
-        return _render_data_wide(kin, info, reset_pressed, W, H)
+        return _render_data_wide(kin, info, reset_pressed, W, H, events)
     panel, (bx, by, bw, bh) = _panel(kin, info, reset_pressed)
     s = min(W / PW, H / PH)
     pw, ph = max(1, int(PW * s)), max(1, int(PH * s))
@@ -584,4 +711,31 @@ if __name__ == "__main__":
         t += 1 / 30
     cv2.imwrite("dashboard_preview.png", render(kin, track, info, trail))
     cv2.imwrite("map_preview.png", render_map(kin, track, info, trail))
-    print("wrote dashboard_preview.png, map_preview.png; final state:", kin.state)
+
+    # data view with synthetic sensor events: acceleration / braking at every level, cornering both ways
+    # (MEDIUM and HARD), a spike, and a left corner still in progress at the end
+    import os
+    from events import EventDetector
+    from imu_state import ImuState
+    imu, ev = ImuState(), EventDetector()
+    # (s, forward m/s^2, turn rate deg/s (+ = left), sideways m/s^2)
+    profile = [(0.4, 0.0, 0, 0.0), (0.7, 0.35, 0, 0.0), (0.5, 0.0, 0, 0.0), (1.4, 0.1, 62, 0.7),
+               (0.6, 0.0, 0, 0.0), (0.8, 1.3, 0, 0.0), (0.6, 0.05, 0, 0.0), (0.7, -0.38, 0, 0.0),
+               (0.5, 0.0, 0, 0.0), (1.2, -0.2, -75, -1.3), (0.6, 0.0, 0, 0.0), (0.8, 0.75, 0, 0.0),
+               (0.6, 0.0, 0, 0.0), (0.04, 5.0, 0, 0.0), (0.6, 0.0, 0, 0.0), (1.0, 0.0, 55, 0.8),
+               (0.6, 0.0, 0, 0.0), (0.7, -1.45, 0, 0.0), (0.6, 0.0, 0, 0.0), (1.1, 0.1, 58, 0.75)]
+    ti, wall0 = 0.0, time.time() - 20
+    for secs, a, yaw, side in profile:
+        for _ in range(int(secs * 50)):  # 50 readings/s
+            imu.update(ti, a, yaw, side)
+            ev.update(ti, imu.accel, imu.raw, wall0 + ti, yaw_rate=imu.yaw_rate, side=imu.side,
+                      side_raw=imu.side_raw)
+            ti += 0.02
+    kin.imu, kin.sensor_ok, kin.source = imu, True, IMU
+    data = render_data(kin, info, False, (1920, 1080), ev)
+    cv2.imwrite("data_preview.png", data)
+    docs = os.path.join(C._ROOT, "docs")
+    os.makedirs(docs, exist_ok=True)
+    cv2.imwrite(os.path.join(docs, "ui_mockup_events.png"), data)
+    print("wrote dashboard_preview.png, map_preview.png, data_preview.png, docs/ui_mockup_events.png;"
+          " final state:", kin.state)

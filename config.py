@@ -22,6 +22,12 @@ ACCEL_THRESHOLD = 15.0      # cm/s^2: acceleration above this -> ACCELERATING
 BRAKE_THRESHOLD = 15.0      # cm/s^2: deceleration below -this -> BRAKING
 HYST_FRACTION = 0.5         # a state is kept until accel falls inside this fraction of its threshold
 
+# ---------------------------------------------------------------- reversing (camera)
+# The car faces from the marker centre towards the middle of its first edge (corner 0 -> corner 1,
+# the top edge of the printed marker), turned by MARKER_FRONT_DEG clockwise in the camera image.
+MARKER_FRONT_DEG = 0.0      # 0 = marker top edge points to the front of the car; 90 / 180 / -90 if stuck turned; None = off
+REVERSE_HOLD_S = 0.3        # moving the other way this long before switching to / from REVERSING
+
 # ---------------------------------------------------------------- turning (camera and sensor)
 TURN_THRESHOLD_DPS = 25.0   # deg/s: turning faster than this -> TURNING LEFT / RIGHT
 TURN_HYST_FRACTION = 0.5    # a turn is kept until the rate falls inside this fraction of the threshold
@@ -55,6 +61,34 @@ IMU_FORWARD_SIGN = 1        # set -1 if ACCELERATING and BRAKING come out swappe
 IMU_YAW_AXIS = "z"          # Z = vertical when the board lies flat
 IMU_YAW_SIGN = 1            # set -1 if LEFT and RIGHT come out swapped
 
+# ---------------------------------------------------------------- braking / hard acceleration events (sensor)
+# Acceleration = speed going up (+), braking = speed going down (-). Values in cm/s^2 of smoothed forward accel.
+# No events while REVERSING. Run `python tools/learn_thresholds.py` on logs/imu files for suggested values.
+ACCEL_NORMAL_MIN = 20.0     # speeding up harder than this starts an acceleration event
+ACCEL_MEDIUM_MIN = 50.0     # event peak from here = MEDIUM acceleration
+ACCEL_HARD_MIN = 100.0      # event peak from here = HARD acceleration
+BRAKE_NORMAL_MIN = 20.0     # braking harder than this starts a braking event
+BRAKE_MEDIUM_MIN = 50.0     # event peak from here = MEDIUM braking
+BRAKE_HARD_MIN = 100.0      # event peak from here = HARD braking
+EVENT_HYST = 0.5            # an event ends when the accel falls inside this fraction of its start threshold
+EVENT_MIN_DURATION_S = 0.3  # shorter events are bumps, not braking / accelerating
+EVENT_GLITCH_CM_S2 = 300.0  # raw readings bigger than this are spikes and are ignored
+EVENT_GLITCH_HOLD_S = 0.3   # also ignore this long after a spike (its smoothed tail)
+# Cornering = turning faster than TURN_THRESHOLD_DPS while max(|forward|, |sideways|) accel reaches CORNER_MEDIUM_MIN.
+# Sideways = the horizontal axis that is neither IMU_FORWARD_AXIS nor IMU_YAW_AXIS. No NORMAL level.
+CORNER_MEDIUM_MIN = ACCEL_MEDIUM_MIN  # accel during a turn from here = MEDIUM cornering (also starts the event)
+CORNER_HARD_MIN = 100.0     # accel during a turn from here = HARD cornering
+EVENT_MAX_DURATION_S = 5.0  # longer acceleration / braking events are not real (sensor offset): discarded
+CORNER_MAX_DURATION_S = 5.0 # longer cornering events are discarded
+CORNER_MAX_DEG = 360.0      # corners that turned more than this are discarded
+
+# ---------------------------------------------------------------- standing still: event gate + auto re-zero (sensor)
+# Standing still = camera says STOPPED while the marker is seen; off camera = no motor vibration (sensor).
+# No events start while standing still. The resting offsets (tilt, gyro drift) are re-measured automatically.
+REZERO_STILL_S = 1.0        # standing still this long before the sensor offsets are re-zeroed
+REZERO_RATE = 0.5           # 1/s: how fast the offsets follow while re-zeroing (0.5 = about 2 s to settle)
+OFFSET_WARN_S = 1.0         # standing still but accel / turn rate above the event thresholds this long -> SENSOR OFFSET
+
 # ---------------------------------------------------------------- track following
 import os as _os
 _ROOT = _os.path.dirname(_os.path.abspath(__file__))
@@ -69,7 +103,7 @@ PRINT_INTERVAL_S = 5.0      # periodic terminal summary; state changes print imm
 
 # ---------------------------------------------------------------- dashboard
 DASHBOARD_SIZE = (1920, 1080)  # default render size; the dashboard is redrawn at the real window size
-GRAPH_SECONDS = 10.0        # time span shown by the two graphs
+GRAPH_SECONDS = 10.0        # time span of the speed graph in the small telemetry panel
 TRAIL_MAX = 600             # number of past positions kept for the map trail
 TRAIL_COLOR = (255, 130, 0) # colour of the driven path (trajectory) on the map, in B,G,R order (blue)
 TRAIL_WIDTH = 8             # width of the driven path on the map (was 18)
@@ -104,6 +138,15 @@ STATE_COLORS = {
     "STOPPED": (150, 150, 150),
     "NO SIGNAL": (60, 60, 60),
     "NO SENSOR": (0, 140, 255),
+    "REVERSING": (220, 110, 200),
+}
+EVENT_COLORS = {            # data view: event type and level colours
+    "ACCEL": (90, 210, 90),
+    "BRAKE": (70, 70, 245),
+    "NORMAL": (0, 215, 255),
+    "MEDIUM": (0, 140, 255),
+    "HARD": (60, 60, 235),
+    "CORNER": (220, 120, 200),
 }
 TURN_COLOR = (0, 180, 255)  # amber: turn lamp on the dashboard and blinkers on the car
 TRACK_COLOR = (255, 255, 255)

@@ -1,0 +1,86 @@
+time,type,level,peak_cms2,duration_s,speed_before_cms,speed_after_cms
+09:31:43.7,Braking,NORMAL,23.6,0.42,camera lost,camera lost
+09:31:44.7,Acceleration,MEDIUM,77.2,0.40,camera lost,camera lost
+09:31:46.1,Braking,HARD,134.1,0.31,camera lost,camera lost
+09:31:47.1,Braking,MEDIUM,99.9,0.41,camera lost,camera lost
+09:31:48.1,Acceleration,NORMAL,24.4,0.72,camera lost,camera lost
+09:31:50.0,Acceleration,HARD,118.9,0.41,camera lost,camera lost
+09:31:51.6,Braking,MEDIUM,80.9,0.41,camera lost,camera lost
+09:31:53.7,Acceleration,NORMAL,21.1,0.32,camera lost,camera lost
+09:31:54.0,Braking,MEDIUM,74.5,0.45,camera lost,camera lost
+09:31:55.7,Acceleration,HARD,134.3,0.82,camera lost,camera lost
+09:31:57.0,Acceleration,MEDIUM,91.3,1.79,camera lost,camera lost
+09:32:02.9,Braking,MEDIUM,78.8,0.86,camera lost,camera lost
+09:32:03.8,Braking,NORMAL,40.0,0.45,camera lost,camera lost
+09:32:04.3,Acceleration,MEDIUM,84.4,0.51,camera lost,camera lost
+09:32:06.8,Acceleration,HARD,118.9,0.41,camera lost,camera lost
+09:32:07.4,Braking,HARD,130.8,0.43,camera lost,camera lost
+09:32:09.0,Acceleration,MEDIUM,63.3,0.73,camera lost,camera lost
+09:32:11.5,Braking,NORMAL,35.6,0.30,camera lost,0.0
+09:32:11.8,Acceleration,MEDIUM,98.2,0.62,0.0,camera lost
+09:32:13.3,Braking,HARD,145.7,0.83,camera lost,0.0
+09:32:16.8,Acceleration,HARD,132.7,0.32,camera lost,0.0
+09:32:17.2,Acceleration,NORMAL,39.2,0.63,0.0,camera lost
+09:32:18.1,Braking,HARD,158.8,0.37,camera lost,camera lost
+09:32:22.6,Braking,NORMAL,30.5,0.31,camera lost,0.0
+09:32:26.0,Acceleration,NORMAL,27.7,0.30,0.0,camera lost
+09:46:19.5,Braking,HARD,234.5,2.97,16.6,camera lost
+09:46:22.6,Acceleration,HARD,173.3,1.00,camera lost,camera lost
+09:46:23.6,Braking,HARD,187.9,0.51,camera lost,camera lost
+09:46:24.6,Acceleration,HARD,259.4,18.70,camera lost,camera lost
+09:46:43.5,Acceleration,HARD,149.0,0.56,camera lost,camera lost
+09:46:44.1,Braking,HARD,188.9,2.73,camera lost,camera lost
+09:46:47.1,Braking,MEDIUM,50.7,0.60,camera lost,camera lost
+09:46:47.7,Acceleration,HARD,284.9,7.06,camera lost,camera lost
+09:46:54.8,Braking,HARD,249.7,7.49,camera lost,camera lost
+09:47:02.5,Braking,HARD,289.0,24.34,camera lost,camera lost
+09:47:27.0,Braking,HARD,151.9,0.83,camera lost,camera lost
+09:47:29.2,Braking,HARD,235.5,0.99,camera lost,camera lost
+09:47:30.6,Acceleration,HARD,233.3,2.98,camera lost,camera lost
+09:47:33.6,Braking,HARD,115.4,0.44,camera lost,camera lost
+09:47:34.0,Acceleration,HARD,162.9,2.01,camera lost,camera lost
+09:47:36.0,Braking,HARD,268.7,3.94,camera lost,camera lost
+09:47:40.0,Acceleration,HARD,274.0,1.11,camera lost,camera lost
+09:47:41.5,Acceleration,MEDIUM,70.6,0.55,camera lost,camera lost
+09:47:42.0,Braking,HARD,298.3,23.59,camera lost,camera lost
+09:48:50.4,Braking,HARD,142.2,2.05,45.7,0.6
+09:48:53.4,Braking,HARD,136.5,2.76,14.6,42.0
+09:49:33.2,Braking,MEDIUM,99.8,0.72,21.9,14.0
+09:49:34.5,Braking,HARD,226.1,3.01,0.0,1.3
+09:49:37.5,Braking,HARD,145.4,0.87,1.3,3.4
+09:49:38.7,Braking,MEDIUM,92.3,15.04,31.8,camera lost
+09:50:42.1,Braking,HARD,144.0,1.46,4.4,camera lost
+09:50:43.6,Braking,MEDIUM,75.3,0.41,0.0,5.3
+09:50:44.0,Acceleration,MEDIUM,65.1,0.33,5.3,7.8
+09:50:44.3,Braking,HARD,224.6,1.72,7.8,3.9
+09:50:49.3,Braking,HARD,107.0,0.93,24.1,0.0
+09:51:02.4,Braking,HARD,190.3,2.71,4.6,6.9
+09:51:05.2,Braking,HARD,118.6,0.73,5.7,3.9
+09:51:06.1,Braking,HARD,123.2,0.93,3.9,3.1
+09:51:07.2,Braking,HARD,123.4,1.02,20.7,10.8
+09:51:08.5,Braking,HARD,114.7,0.92,2.3,10.0
+09:51:09.5,Braking,HARD,167.4,0.88,10.0,1.9
+09:51:10.7,Braking,MEDIUM,98.8,2.11,7.4,11.2
+09:51:12.8,Acceleration,MEDIUM,82.0,0.65,11.2,127.2
+09:51:13.5,Braking,HARD,114.4,0.57,127.2,6.0
+09:51:14.6,Braking,MEDIUM,86.7,0.97,11.8,3.0
+09:51:15.6,Braking,MEDIUM,81.8,0.46,30.0,6.7
+09:51:16.3,Braking,HARD,148.6,1.62,6.4,2.9
+09:51:18.0,Braking,HARD,202.6,4.98,22.2,0.0
+09:51:23.0,Acceleration,MEDIUM,91.2,0.40,0.0,60.8
+09:51:30.7,Braking,MEDIUM,82.9,0.32,17.2,7.6
+09:51:31.0,Acceleration,NORMAL,39.1,0.41,7.6,33.1
+09:51:38.9,Braking,MEDIUM,76.6,0.41,35.4,camera lost
+09:51:40.5,Braking,HARD,107.3,0.74,8.6,4.7
+09:51:42.8,Braking,HARD,162.4,0.83,camera lost,23.8
+09:51:45.2,Braking,HARD,130.2,2.03,63.5,1.0
+09:51:49.8,Braking,HARD,128.8,2.50,24.8,6.0
+09:51:52.3,Acceleration,NORMAL,29.7,0.76,6.0,24.4
+09:51:53.1,Braking,HARD,108.2,1.64,24.4,0.9
+09:53:06.0,Braking,HARD,130.5,0.41,28.8,10.6
+09:53:18.7,Braking,HARD,134.6,6.44,15.9,camera lost
+09:53:25.2,Acceleration,HARD,121.5,0.61,camera lost,0.0
+09:53:26.3,Braking,MEDIUM,89.0,0.51,8.8,53.5
+09:53:46.7,Braking,HARD,121.3,15.82,5.8,6.7
+09:54:02.5,Acceleration,NORMAL,37.1,0.51,6.7,0.0
+09:54:03.0,Braking,HARD,164.5,44.41,0.0,10.1

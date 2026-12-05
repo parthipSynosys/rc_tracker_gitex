@@ -11,9 +11,9 @@ for _sub in ("", "aruco", "fusion", "maps", "ui", "sensor"):
 
 import config as C
 from imu_reader import ImuReader, Sample, parse
-from imu_state import ImuState
-from kinematics import (ACCELERATING, BRAKING, CAMERA, CRUISING, IMU, LEFT, NO_SENSOR, RIGHT, STOPPED,
-                        STRAIGHT, Kinematics)
+from imu_state import ImuState, side_axis
+from kinematics import (ACCELERATING, BRAKING, CAMERA, CRUISING, IMU, LEFT, NO_SENSOR, NO_SIGNAL, RIGHT,
+                        REVERSING, STOPPED, STRAIGHT, Kinematics)
 
 C.MOTION_SOURCE = "sensor"
 
@@ -88,6 +88,37 @@ def test_mounting_flip():
     assert imu.motion == BRAKING, imu.motion
 
 
+def test_still_ignores_offsets_and_gyro_bias():
+    imu = ImuState()
+    t = feed(imu, 0, 1.0, -0.62, 32.0)    # idle, but tilted and with a gyro bias
+    assert imu.still, "a constant offset must not count as motion for `still`"
+    for i in range(50):                    # motor vibration
+        imu.update(t, 0.3 if i % 2 else -0.3, 0.0)
+        t += 1 / HZ
+    assert not imu.still
+    t = feed(imu, t, 0.2, 0.0)
+    assert not imu.still                   # calm, but not yet for IMU_STILL_S
+    feed(imu, t, 0.5, 0.0)
+    assert imu.still
+
+
+def test_sideways_axis():
+    assert side_axis("x", "z") == "y" and side_axis("y", "z") == "x" and side_axis("z", "x") == "y"
+    assert side_axis("x", "x") is None  # forward and yaw clash: no sideways axis
+    old = C.IMU_FORWARD_AXIS
+    try:
+        for fwd, sample, want in (("x", Sample(0, 0.1, 0.9, 9.8, 0, 0, 0, 0), 90.0),
+                                  ("y", Sample(0, 0.9, 0.1, 9.8, 0, 0, 0, 0), 90.0)):
+            C.IMU_FORWARD_AXIS = fwd
+            imu = ImuState()
+            for i in range(100):
+                imu.feed(sample._replace(t_dev=i / HZ))
+            assert abs(imu.side - want) < 1 and abs(imu.accel - 10.0) < 1, (fwd, imu.side, imu.accel)
+            assert abs(imu.side_raw - want) < 1e-9
+    finally:
+        C.IMU_FORWARD_AXIS = old
+
+
 def _cruise(k, t0, secs, x0=100.0, y=300.0, speed=40.0):
     t, x = t0, x0
     for _ in range(int(secs * FPS)):
@@ -160,6 +191,61 @@ def test_camera_turn_in_camera_mode():
     assert abs(k.yaw_rate + 57.3) < 8, k.yaw_rate
 
 
+def test_marker_lost_sensor_keeps_braking():
+    k = Kinematics()
+    imu = ImuState()
+    feed(imu, 0, 0.5, 0.0)
+    k.imu = imu
+    t, x = _cruise(k, 0, 2)
+    assert k.state == CRUISING
+    t_imu = feed(imu, 0.5, 0.5, -0.8, -60.0)  # sensor feels braking + turning right ...
+    for _ in range(15):                        # ... while the camera has lost the marker
+        k.update_lost(t)
+        t += 1 / FPS
+    assert k.state == BRAKING, k.state
+    assert abs(k.accel - imu.accel) < 1e-9 and k.accel < -60, k.accel
+    assert k.turn == RIGHT and k.brake_events == 1 and k.brake_time > 0.3
+    assert k.speed == 0 and k.pos_px is None and k.history[-1][3] == BRAKING
+    feed(imu, t_imu, 1.0, 0.0)                 # calm: sensor says not moving -> STOPPED
+    k.update_lost(t)
+    assert not imu.moving and k.state == STOPPED, k.state
+
+
+def test_marker_never_seen_uses_sensor():
+    k = Kinematics()
+    k.update_lost(0.0)
+    assert k.state == NO_SIGNAL  # no sensor yet
+    imu = ImuState()
+    feed(imu, 0, 0.5, 0.8)
+    k.imu = imu
+    k.update_lost(0.1)
+    assert k.t0 is None and k.state == ACCELERATING and k.accel > 60, (k.state, k.accel)
+
+
+def test_marker_lost_keeps_reversing():
+    k = Kinematics()
+    imu = ImuState()
+    feed(imu, 0, 0.5, -0.8)  # backwards: the forward axis reads "braking"
+    k.imu = imu
+    k.reversing = True       # last direction seen by the camera
+    k.update_lost(0.0)
+    assert k.state == REVERSING, k.state
+
+
+def test_marker_lost_camera_mode_unchanged():
+    k = Kinematics()
+    imu = ImuState()
+    feed(imu, 0, 0.5, -0.8)
+    k.imu = imu
+    C.MOTION_SOURCE = "camera"
+    try:
+        t, x = _cruise(k, 0, 2)
+        k.update_lost(t)
+    finally:
+        C.MOTION_SOURCE = "sensor"
+    assert k.state == NO_SIGNAL and k.accel == 0 and k.turn == STRAIGHT, (k.state, k.accel)
+
+
 def test_moving_and_estimates():
     imu = ImuState()
     t = 0.0
@@ -224,6 +310,7 @@ def test_reader_tcp_with_calibration():
         assert r.connected
         last = got[-1]
         assert abs(last.ax - 0.5) < 1e-6 and abs(last.gz - 30) < 1e-6 and abs(last.az - 10.6) < 1e-6, last
+        assert abs(last.ay) < 1e-6, last  # sideways axis: resting offset removed like the forward one
         conn.close()
     finally:
         r.stop()

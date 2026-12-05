@@ -10,6 +10,7 @@ BRAKING = "BRAKING"
 STOPPED = "STOPPED"
 NO_SIGNAL = "NO SIGNAL"
 NO_SENSOR = "NO SENSOR"   # MOTION_SOURCE = "sensor" but no readings are arriving
+REVERSING = "REVERSING"   # moving opposite to the way the car faces (marker orientation)
 
 LEFT = "LEFT"
 RIGHT = "RIGHT"
@@ -44,6 +45,18 @@ def next_turn(prev, yaw_dps, thr):
     if yaw_dps < -thr:
         return RIGHT
     return STRAIGHT
+
+
+def marker_facing(corners, center=None):
+    """Direction the car faces (radians, image coordinates, y down) from the marker corners:
+    centre -> midpoint of the first edge (corners[0] -> corners[1]), turned by MARKER_FRONT_DEG
+    (clockwise in the camera image). None if MARKER_FRONT_DEG is None (reverse detection off)."""
+    if C.MARKER_FRONT_DEG is None or corners is None:
+        return None
+    pts = [(float(p[0]), float(p[1])) for p in corners]
+    cx, cy = center if center is not None else (sum(p[0] for p in pts) / 4, sum(p[1] for p in pts) / 4)
+    mx, my = (pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2
+    return math.atan2(my - cy, mx - cx) + math.radians(C.MARKER_FRONT_DEG)
 
 
 def lsq_slope(ts, vs):
@@ -101,6 +114,8 @@ class Kinematics:
         self.sensor_ok = False   # True while the sensor is sending (only matters when source is IMU)
         self._hd = deque()       # (t, unwrapped heading) for the camera turn rate
         self._hd_raw = None
+        self.reversing = False   # last known direction; kept while the marker is lost
+        self._rev_since = None   # when the other direction was first seen (REVERSE_HOLD_S)
 
     # ------------------------------------------------------------ properties
     @property
@@ -123,8 +138,9 @@ class Kinematics:
         return (self.pos_px[0] * self.scale, self.pos_px[1] * self.scale)
 
     # ------------------------------------------------------------ updates
-    def update(self, t, x_px, y_px, side_px):
-        """Feed one marker detection. t in seconds (monotonic)."""
+    def update(self, t, x_px, y_px, side_px, facing=None):
+        """Feed one marker detection. t in seconds (monotonic).
+        facing: direction the car faces (marker_facing(), radians) or None = no reverse detection."""
         if side_px and side_px > 1:
             raw = C.MARKER_SIZE_CM / side_px
             a = C.SCALE_EMA_ALPHA
@@ -161,6 +177,7 @@ class Kinematics:
         if speed_valid and self.speed > C.STOP_SPEED:
             self.heading = math.atan2(self.vy, self.vx)
         self._camera_turn(t, speed_valid)
+        self._update_direction(t, speed_valid, facing)
 
         sensor_motion = None
         if self._use_sensor():  # sensor only: accelerating / braking / turning never come from the camera
@@ -170,27 +187,21 @@ class Kinematics:
             self.turn, self.yaw_rate = (imu.turn, imu.yaw_rate) if imu else (STRAIGHT, 0.0)
             sensor_motion = imu.motion if imu else NO_SENSOR
 
-        prev = self.state
-        self.state = self._next_state(sensor_motion)
-        if self.state == BRAKING and prev != BRAKING:
-            self.brake_events += 1
-
-        # stats
+        self._set_state(self._next_state(sensor_motion), dt, accel_valid)
         if self.state != STOPPED:
             self.distance += self.speed * dt
         self.max_speed = max(self.max_speed, self.speed)
-        if accel_valid:
-            self.max_accel = max(self.max_accel, self.accel)
-            self.max_brake = max(self.max_brake, -self.accel)
-        if self.state == BRAKING:
-            self.brake_time += dt
         self._log(t)
 
     def update_lost(self, t):
-        """Call when the marker was not found in this frame."""
-        if self.t0 is None:
+        """Call when the marker was not found in this frame. Camera values (speed, position) are gone;
+        with MOTION_SOURCE = "sensor" and the sensor ready, accel / state / turn keep coming from it
+        (STOPPED when the sensor says the car is not moving) - also before the marker was ever seen."""
+        sensor = self._use_sensor() and self.sensor_ok
+        if self.t0 is None and not sensor:
             self.state = NO_SIGNAL
             return
+        dt = min(t - self.t_last, 0.5) if self.t_last is not None else 0.0
         self.t_last = t
         if self.lost_since is None:
             self.lost_since = t
@@ -198,15 +209,49 @@ class Kinematics:
         self._spd.clear()
         self.speed = self.accel = self.vx = self.vy = 0.0
         self.pos_px = None
-        self.state = NO_SIGNAL
         self._hd.clear()
         self._hd_raw = None
-        self.turn, self.yaw_rate = STRAIGHT, 0.0
-        if self._use_sensor() and self.sensor_ok:
-            self.turn, self.yaw_rate = self.imu.turn, self.imu.yaw_rate
+        self._rev_since = None  # direction: keep the last known one until the marker is seen again
+        if sensor:
+            imu = self.imu
+            self.accel, self.turn, self.yaw_rate = imu.accel, imu.turn, imu.yaw_rate
+            if not imu.moving:
+                state = STOPPED
+            else:
+                state = REVERSING if self.reversing else imu.motion
+            self._set_state(state, dt, True)
+        else:
+            self.state = NO_SIGNAL
+            self.turn, self.yaw_rate = STRAIGHT, 0.0
         self._log(t)
 
     # ------------------------------------------------------------ internals
+    def _set_state(self, state, dt, accel_valid):
+        """New state + the braking / max accel stats (no accel / brake stats while REVERSING)."""
+        prev, self.state = self.state, state
+        if state == BRAKING and prev != BRAKING:
+            self.brake_events += 1
+        if state == BRAKING:
+            self.brake_time += dt
+        if accel_valid and state != REVERSING:
+            self.max_accel = max(self.max_accel, self.accel)
+            self.max_brake = max(self.max_brake, -self.accel)
+
+    def _update_direction(self, t, speed_valid, facing):
+        """REVERSING when the camera velocity points more than 90 deg away from the way the car faces,
+        for REVERSE_HOLD_S (both ways, so it does not flicker). Only judged while clearly moving."""
+        if facing is None or not speed_valid or self.speed <= C.STOP_SPEED + C.STOP_HYST:
+            self._rev_since = None
+            return
+        dot = self.vx * math.cos(facing) + self.vy * math.sin(facing)
+        backwards = dot < 0  # angle between facing and velocity > 90 deg
+        if backwards == self.reversing:
+            self._rev_since = None
+        elif self._rev_since is None:
+            self._rev_since = t
+        if self._rev_since is not None and t - self._rev_since >= C.REVERSE_HOLD_S:
+            self.reversing, self._rev_since = backwards, None
+
     def _use_sensor(self):
         """Read MOTION_SOURCE and whether the sensor is sending right now."""
         self.source = IMU if C.MOTION_SOURCE == "sensor" else CAMERA
@@ -221,6 +266,10 @@ class Kinematics:
                 return STOPPED
         elif sp < C.STOP_SPEED:
             return STOPPED
+        if imu_motion == NO_SENSOR:
+            return NO_SENSOR
+        if self.reversing:
+            return REVERSING
         if imu_motion is not None:
             return imu_motion
         return next_motion(s, self.accel, C.ACCEL_THRESHOLD, C.BRAKE_THRESHOLD)

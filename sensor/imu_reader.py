@@ -47,6 +47,12 @@ def parse(line, t_pc=0.0):
     return Sample(ms / 1000.0, ax, ay, az, gx, gy, gz, t_pc)
 
 
+def _offset_fields():
+    """Fields with a resting offset: every gyro axis and the two horizontal accel axes (forward + sideways).
+    The vertical accel axis (IMU_YAW_AXIS) carries gravity and is left alone."""
+    return [f"a{a}" for a in "xyz" if a != C.IMU_YAW_AXIS] + ["gx", "gy", "gz"]
+
+
 class ImuReader:
     def __init__(self, port=None, host=None):
         self.host = getattr(C, "IMU_HOST", None) if host is None else host
@@ -61,8 +67,9 @@ class ImuReader:
         self._sock = None
         self._thread = None
         self._running = False
-        self._bias = None        # TCP mode: (ax, ay, gx, gy, gz) resting offset
+        self._bias = None        # {field: resting offset} for the horizontal accel axes + gyro (None = none yet)
         self._calib = []
+        self._rz_t = None        # device time of the last re-zero step
 
     # ------------------------------------------------------------ start / stop
     def start(self):
@@ -113,7 +120,7 @@ class ImuReader:
                 break
             now = time.perf_counter()
             samples = [s for s in (parse(l, now) for l in data.decode("ascii", "ignore").splitlines()) if s]
-            self._store(samples, addr[0], now)
+            self._store([self._apply(s) for s in samples], addr[0], now)
 
     # ------------------------------------------------------------ TCP (ESP32 is the server)
     def _run_tcp(self):
@@ -170,14 +177,38 @@ class ImuReader:
             if s.t_pc - self._calib[0].t_pc < C.IMU_CALIBRATE_S:
                 return None
             n = len(self._calib)
-            self._bias = tuple(sum(getattr(c, f) for c in self._calib) / n for f in ("ax", "ay", "gx", "gy", "gz"))
+            # every gyro axis, and the two horizontal accel axes (forward + sideways); the vertical one
+            # (IMU_YAW_AXIS) carries gravity and is left alone
+            self._bias = {f: sum(getattr(c, f) for c in self._calib) / n for f in _offset_fields()}
             self._calib = []
-            b = self._bias
-            print(f"Sensor: calibration done ({n} readings). Offset ax={b[0]:+.2f} ay={b[1]:+.2f} m/s^2, "
-                  f"gyro {b[2]:+.2f} {b[3]:+.2f} {b[4]:+.2f} deg/s")
+            print(f"Sensor: calibration done ({n} readings). Offset "
+                  + " ".join(f"{f}={v:+.2f}" for f, v in self._bias.items()) + "  (m/s^2, deg/s)")
             return None
-        bax, bay, bgx, bgy, bgz = self._bias
-        return s._replace(ax=s.ax - bax, ay=s.ay - bay, gx=s.gx - bgx, gy=s.gy - bgy, gz=s.gz - bgz)
+        return self._apply(s)
+
+    def _apply(self, s):
+        """Subtract the resting offsets (if any) from one reading."""
+        bias = self._bias   # one read: rezero() swaps in a new dict from the main thread
+        return s if not bias else s._replace(**{f: getattr(s, f) - b for f, b in bias.items()})
+
+    def rezero(self, s):
+        """Call for each offset-corrected reading `s` while the car is confirmed standing still (never while it
+        moves). What is left on the horizontal accel axes and the gyro is then an offset (tilt, gyro drift), so the
+        offsets move a little towards it (exponential average, REZERO_RATE per second)."""
+        dt = None if self._rz_t is None else s.t_dev - self._rz_t
+        self._rz_t = s.t_dev
+        if dt is None or not 0 < dt < 0.5:   # first step, or a gap since the last re-zero
+            dt = 0.01
+        k = min(1.0, C.REZERO_RATE * dt)
+        bias = dict(self._bias or {})
+        for f in _offset_fields():
+            bias[f] = bias.get(f, 0.0) + k * getattr(s, f)
+        self._bias = bias                    # swapped in whole, so the reader thread never sees half an update
+
+    @property
+    def offsets(self):
+        """Current resting offsets {field: value} (m/s^2, deg/s), empty if none."""
+        return dict(self._bias or {})
 
     # ------------------------------------------------------------ shared
     def _store(self, samples, device, now):

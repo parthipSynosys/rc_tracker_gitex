@@ -25,9 +25,10 @@ import numpy as np
 
 import config as C
 import dashboard
+from events import EventDetector, event_label, is_stationary
 from imu_reader import ImuReader
 from imu_state import ImuState
-from kinematics import Kinematics, IMU, NO_SIGNAL, STRAIGHT
+from kinematics import Kinematics, IMU, STRAIGHT, marker_facing
 from track import Track, draw_track
 from tracker import MarkerTracker, draw_detection
 
@@ -61,6 +62,8 @@ class Monitor:
         self.view = C.START_VIEW if C.START_VIEW in VIEWS else "camera"
         self.imu_reader = ImuReader() if C.IMU_ENABLED else None
         self.imu = ImuState()
+        self._offset_warned = False
+        self.events = EventDetector(os.path.join(C.IMU_LOG_DIR, f"events_{datetime.now():%Y%m%d_%H%M%S}.csv"))
         self._imu_connected = False
         self._imu_csv_file = self._imu_csv = None
         self._last_turn = STRAIGHT
@@ -70,6 +73,7 @@ class Monitor:
     def reset(self):
         self.kin.reset()
         self.imu.reset_estimates()
+        self.events.reset()
         self.trail.clear()
         self._flash_until = time.perf_counter() + 0.3
         print("Stats reset.")
@@ -170,7 +174,7 @@ class Monitor:
                 out = dash(FULL_WIN)
                 self._disp = (1.0, 0, 0)
             elif self.view == "data":
-                out = dashboard.render_data(self.kin, info, pressed, self._win_size(FULL_WIN))
+                out = dashboard.render_data(self.kin, info, pressed, self._win_size(FULL_WIN), self.events)
                 self._disp = (1.0, 0, 0)
             else:
                 out = dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
@@ -181,7 +185,8 @@ class Monitor:
             cv2.imshow(MAP_WIN, dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
                                                      self._win_size(MAP_WIN)))
             cv2.imshow(DATA_WIN, dashboard.render_data(self.kin, info, pressed,
-                                                       self._win_size(DATA_WIN, (100, 100), (540, 621))))
+                                                       self._win_size(DATA_WIN, (100, 100), (540, 621)),
+                                                       self.events))
             self._disp = (1.0, 0, 0)
         else:
             cv2.imshow(CAM_WIN, self._fit(CAM_WIN, frame)[0])
@@ -201,7 +206,7 @@ class Monitor:
         self._update_imu()
         info = None
         if det.found:
-            self.kin.update(t, det.center[0], det.center[1], det.side_px)
+            self.kin.update(t, det.center[0], det.center[1], det.side_px, marker_facing(det.corners, det.center))
             self.trail.append(det.center)
             if self.track is not None and self.kin.scale:
                 info = self.track.project(det.center, self.kin.scale)
@@ -217,9 +222,23 @@ class Monitor:
         if self.imu_reader is None:
             self.kin.imu = None
             return
+        reversing = self.kin.reversing
+        now_pc, now_wall = time.perf_counter(), time.time()
         for s in self.imu_reader.read():
             self.imu.feed(s)
             self._log_imu(s)
+            if self.imu.ready:  # acceleration / braking / cornering events (sensor only)
+                i, ev = self.imu, self.events
+                still = is_stationary(self.kin, i)   # camera STOPPED, or no vibration off camera
+                for e in ev.update(i.t, i.accel, i.raw, now_wall - (now_pc - s.t_pc), reversing,
+                                   yaw_rate=i.yaw_rate, side=i.side, side_raw=i.side_raw, stationary=still):
+                    print(f"EVENT {e.start}  {event_label(e)} {e.level}  peak {e.peak:.0f} cm/s2  {e.duration:.1f} s")
+                if still and ev.rezero_due:          # standing still long enough: remove tilt / gyro drift
+                    self.imu_reader.rezero(s)
+                if ev.offset_warning != self._offset_warned:
+                    self._offset_warned = ev.offset_warning
+                    print("SENSOR OFFSET - re-zeroing (car standing still but the sensor reads motion)"
+                          if ev.offset_warning else "Sensor offset settled.")
         connected = self.imu_reader.connected
         if connected != self._imu_connected:
             self._imu_connected = connected
@@ -228,6 +247,7 @@ class Monitor:
             else:
                 print("Sensor disconnected - accelerating / braking / turning show NO SENSOR until it is back.")
                 self.imu.reset()
+                self.events.cancel()
         self.kin.imu = self.imu if connected else None
 
     def _log_imu(self, s):
@@ -249,7 +269,8 @@ class Monitor:
             draw_track(frame, self.track, corridor)
         draw_detection(frame, det)
         k = self.kin
-        txt = f"{k.state}  {k.speed:.1f} cm/s  {k.accel:+.0f} cm/s2"
+        spd = f"{k.speed:.1f}" if k.pos_px is not None else "--"  # camera speed is unknown while lost
+        txt = f"{k.state}  {spd} cm/s  {k.accel:+.0f} cm/s2"
         if k.turn != STRAIGHT:
             txt += f"  TURN {k.turn}"
         if k.source == IMU and not k.sensor_ok:
@@ -292,11 +313,12 @@ class Monitor:
         if not changed and t - self._last_print < C.PRINT_INTERVAL_S:
             return
         self._last_state, self._last_turn, self._last_print = k.state, k.turn, t
-        line = f"[{k.elapsed:7.1f}s] {k.state:<12} {k.speed:6.1f} cm/s  {k.accel:+7.1f} cm/s2"
+        spd = f"{k.speed:6.1f}" if k.pos_px is not None else "    --"
+        line = f"[{k.elapsed:7.1f}s] {k.state:<12} {spd} cm/s  {k.accel:+7.1f} cm/s2"
         if k.turn != STRAIGHT:
             line += f"  turn {k.turn}"
         line += f"  ({k.source.lower()})"
-        if info is not None and k.state != NO_SIGNAL:
+        if info is not None and k.pos_px is not None:
             line += f" | {'ON ' if info['on_track'] else 'OFF'} TRACK {info['dist_cm']:5.1f} cm, {info['progress_pct']:3.0f}%"
         print(line + ("" if changed else "   (periodic)"))
 
@@ -350,6 +372,7 @@ class Monitor:
                 self._csv_file.close()
             if self._imu_csv_file:
                 self._imu_csv_file.close()
+            self.events.close()
             cv2.destroyAllWindows()
         return 0
 

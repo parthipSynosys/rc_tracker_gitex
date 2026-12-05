@@ -1,0 +1,11 @@
+time,type,level,peak_cms2,duration_s,direction,turn_deg
+10:50:42.6,Acceleration,NORMAL,43.0,0.46,,
+10:50:54.5,Acceleration,MEDIUM,54.4,0.85,,
+10:50:54.5,Cornering,HARD,149.2,0.97,RIGHT,22
+10:50:55.3,Braking,HARD,131.5,0.51,,
+10:51:21.7,Braking,NORMAL,40.1,0.34,,
+10:51:23.2,Acceleration,HARD,159.2,1.59,,
+10:51:41.7,Cornering,MEDIUM,72.8,0.59,RIGHT,6
+10:52:57.0,Acceleration,NORMAL,29.1,0.56,,
+10:55:05.3,Acceleration,HARD,113.8,0.46,,
+10:55:05.3,Cornering,HARD,113.8,0.46,RIGHT,65

@@ -7,7 +7,9 @@ for _sub in ("", "aruco", "fusion", "maps", "ui", "sensor"):
     sys.path.insert(0, os.path.join(_ROOT, _sub))
 
 import config as C
-from kinematics import Kinematics, ACCELERATING, BRAKING, CRUISING, STOPPED, NO_SIGNAL
+import math
+
+from kinematics import Kinematics, ACCELERATING, BRAKING, CRUISING, REVERSING, STOPPED, NO_SIGNAL, marker_facing
 from track import Track
 
 C.MOTION_SOURCE = "camera"  # these tests check the camera-only calculation
@@ -89,6 +91,80 @@ def test_lost_marker_no_spike():
         peak = max(peak, k.speed, abs(k.accel))
         t += 1 / FPS
     assert peak < 1.0, peak
+
+
+def corners(cx, cy, facing, half=40.0):
+    """Synthetic marker corners whose first edge (corner 0 -> 1) is on the side the car faces."""
+    fx, fy = math.cos(facing), math.sin(facing)   # to the front edge
+    rx, ry = -fy, fx                              # along the edge
+    c = [(fx - rx, fy - ry), (fx + rx, fy + ry), (-fx + rx, -fy + ry), (-fx - rx, -fy - ry)]
+    return [(cx + half * a, cy + half * b) for a, b in c]
+
+
+def drive(k, t0, secs, facing, vel_angle, speed=30.0, x0=640.0, y0=360.0):
+    """Car facing `facing`, moving towards `vel_angle` (radians, image coords). Returns (t, x, y)."""
+    t, x, y = t0, x0, y0
+    for _ in range(int(secs * FPS)):
+        v = speed(t - t0) if callable(speed) else speed
+        x += v / 0.1 / FPS * math.cos(vel_angle)
+        y += v / 0.1 / FPS * math.sin(vel_angle)
+        k.update(t, x, y, SIDE, marker_facing(corners(x, y, facing)))
+        t += 1 / FPS
+    return t, x, y
+
+
+def test_marker_facing():
+    for deg in (0, 45, 90, 180, -120):
+        f = math.radians(deg)
+        got = marker_facing(corners(100, 200, f))
+        assert abs((got - f + math.pi) % (2 * math.pi) - math.pi) < 1e-9, (deg, got)
+    old = C.MARKER_FRONT_DEG
+    try:
+        C.MARKER_FRONT_DEG = 90.0  # marker stuck turned: front is 90 deg clockwise from its top edge
+        assert abs(marker_facing(corners(0, 0, 0.0)) - math.pi / 2) < 1e-9
+        C.MARKER_FRONT_DEG = None  # reverse detection off
+        assert marker_facing(corners(0, 0, 0.0)) is None
+    finally:
+        C.MARKER_FRONT_DEG = old
+
+
+def test_forward_is_not_reversing():
+    k = Kinematics()
+    up = -math.pi / 2
+    drive(k, 0, 2, up, up)                      # facing up, driving up
+    assert k.state == CRUISING and not k.reversing, k.state
+    k2 = Kinematics()
+    drive(k2, 0, 2, up, up + math.radians(80))  # 80 deg off: still forward (sideways drift)
+    assert not k2.reversing
+
+
+def test_reversing_and_back():
+    k = Kinematics()
+    up = -math.pi / 2
+    t, x, y = drive(k, 0, 2, up, up)
+    t, x, y = drive(k, t, 0.2, up, -up, x0=x, y0=y)   # backwards for less than REVERSE_HOLD_S ...
+    assert not k.reversing                           # ... no flicker
+    t, x, y = drive(k, t, 1.0, up, -up, x0=x, y0=y)
+    assert k.reversing and k.state == REVERSING, k.state
+    n = k.brake_events                               # (stopping before reversing may count as braking)
+    t, x, y = drive(k, t, 1.0, up, -up, speed=lambda tr: 30 + 20 * tr, x0=x, y0=y)
+    t, x, y = drive(k, t, 1.0, up, -up, speed=lambda tr: 50 - 30 * tr, x0=x, y0=y)
+    assert k.state == REVERSING and k.brake_events == n  # nothing counted while REVERSING
+    for _ in range(10):                              # marker lost: direction is kept
+        k.update_lost(t)
+        t += 1 / FPS
+    assert k.reversing
+    t, x, y = drive(k, t, 1.5, up, up, x0=x + 50, y0=y)
+    assert not k.reversing and k.state != REVERSING, k.state
+
+
+def test_stopped_wins_over_reversing():
+    k = Kinematics()
+    up = -math.pi / 2
+    t, x, y = drive(k, 0, 1.5, up, -up)
+    assert k.state == REVERSING
+    drive(k, t, 1.5, up, up, speed=0.0, x0=x, y0=y)
+    assert k.state == STOPPED and k.reversing  # direction remembered for when it moves again
 
 
 def test_track_projection_square():
