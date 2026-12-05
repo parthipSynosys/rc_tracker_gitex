@@ -22,7 +22,7 @@ HZ = 100
 FPS = 30
 SIDE = 80.0  # px; with MARKER_SIZE_CM = 8 -> 0.1 cm/px
 TH = Thresholds(accel_min=20.0, accel_medium=50.0, accel_hard=100.0,
-                brake_min=20.0, brake_medium=50.0, brake_hard=100.0,
+                brake_min=50.0, brake_medium=100.0, brake_hard=150.0, brake_peak_max=150.0,
                 hyst=0.5, min_duration=0.3, glitch=300.0, glitch_hold=0.3,
                 corner_medium=50.0, corner_hard=100.0, turn=25.0, turn_hyst=0.5,
                 max_duration=5.0, corner_max_duration=5.0, corner_max_deg=360.0, rezero_still=1.0,

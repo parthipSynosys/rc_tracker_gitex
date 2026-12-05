@@ -299,7 +299,7 @@ def _panel(kin, info, pressed):
     put(p, f"({src})", (26 + lw, 120), 0.45, src_col)
     bx, by, bw, bh = 16, 127, PW - 32, 10
     cv2.rectangle(p, (bx, by), (bx + bw, by + bh), (45, 45, 45), -1)
-    frac = max(-1.0, min(1.0, accel / C.ACCEL_BAR_MAX)) if side else 0.0  # deadband: empty bar
+    frac = max(-1.0, min(1.0, accel / _bar_end(side))) if side else 0.0  # deadband: empty bar
     mid = bx + bw // 2
     if frac >= 0:
         cv2.rectangle(p, (mid, by), (mid + int(frac * bw / 2), by + bh), (0, 200, 0), -1)
@@ -419,6 +419,11 @@ def _side_color(side):
 def _mix(col, k, base=CARD):
     """col blended into the card background (k = 0..1)."""
     return tuple(int(c * k + b * (1 - k)) for c, b in zip(col, base))
+
+
+def _bar_end(side):
+    """cm/s^2 at the end of one side of the live bar: braking ends at BRAKE_PEAK_MAX (peaks never go above)."""
+    return C.BRAKE_PEAK_MAX if side < 0 else max(C.ACCEL_BAR_MAX, C.ACCEL_HARD_MIN * 1.5)
 
 
 def _levels(kind):
@@ -547,13 +552,14 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
             T(f"peak this event {ongoing.peak:.0f}   /   {ongoing.elapsed:.1f} s so far", 90 + w, 392, 0.65, TEXT)
     elif accel is not None:
         T("no event", 70, 392, 0.65, DIM)
-    bm = max(C.ACCEL_BAR_MAX, C.ACCEL_HARD_MIN * 1.5, C.BRAKE_HARD_MIN * 1.5)  # cm/s^2 at each end
     bx0, bx1, by0, by1 = 70, 670, 455, 490
     mid, half = (bx0 + bx1) / 2, (bx1 - bx0) / 2
     rect(bx0, by0, bx1, by1, (48, 46, 44))
-    for kind, side in (("BRAKE", -1), ("ACCEL", 1)):  # faint level zones, same on both sides
+    for kind, side in (("BRAKE", -1), ("ACCEL", 1)):  # faint level zones from config; each side its own scale
         n, m, h = _levels(kind)
-        for lo, hi, lv in ((n, m, "NORMAL"), (m, h, "MEDIUM"), (h, bm, "HARD")):
+        bm = _bar_end(side)
+        hard_lo = min(h, bm * 0.95)   # braking HARD = reaching the cap: keep a visible end zone
+        for lo, hi, lv in ((n, m, "NORMAL"), (m, hard_lo, "MEDIUM"), (hard_lo, bm, "HARD")):
             xa, xb = mid + side * min(lo, bm) / bm * half, mid + side * min(hi, bm) / bm * half
             rect(min(xa, xb), by0, max(xa, xb), by1, _mix(lvl_col[lv], 0.22))
         for v in (n, m, h):
@@ -561,7 +567,7 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
             cv2.line(img, (X(x), Y(by1)), (X(x), Y(by1 + 8)), DIM, max(1, int(u)))
             T(f"{v:g}", x, by1 + 30, 0.5, DIM, 1, "c")
     if a_side:   # (empty inside the deadband)
-        end = mid + max(-1.0, min(1.0, accel / bm)) * half
+        end = mid + max(-1.0, min(1.0, accel / _bar_end(a_side))) * half
         rect(min(mid, end), by0 + 7, max(mid, end), by1 - 7, _side_color(a_side))
     cv2.line(img, (X(mid), Y(by0 - 10)), (X(mid), Y(by1 + 10)), TEXT, max(1, int(2 * u)))
     T("BRAKE", bx0, by0 - 14, 0.65, brk_col, 2)
@@ -706,7 +712,9 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
         dot(tx0 + 37, y - 9, 9, lvl_col[lv])
         T(lv.capitalize(), tx0 + 58, y, 0.65, TEXT)
         T(f"{_levels('ACCEL')[i]:g}+", tc[0][0], y, 0.7, TEXT, 2, "r")
-        T(f"{_levels('BRAKE')[i]:g}+", tc[1][0], y, 0.7, TEXT, 2, "r")
+        bv, cap = _levels('BRAKE')[i], C.BRAKE_PEAK_MAX
+        btxt = f"{bv:g}+" if i < 2 else (f"max {cap:g}" if bv >= cap else f"{bv:g}-{cap:g}")   # braking peak capped
+        T(btxt, tc[1][0], y, 0.7, TEXT, 2, "r")
         cv = corner_lv[i]
         T("--" if cv is None else f"{cv:g}+", tc[2][0], y, 0.7, DIM if cv is None else TEXT, 2, "r")
     hline(tx0 + 25, tx1 - 25, 802)

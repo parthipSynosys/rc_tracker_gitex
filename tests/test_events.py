@@ -11,7 +11,7 @@ for _sub in ("", "aruco", "fusion", "maps", "ui", "sensor"):
 
 import config as C
 from events import (ACCEL, BRAKE, CORNER, HARD, LEFT, MEDIUM, NORMAL, RIGHT, Event, EventDetector, Thresholds,
-                    event_label, is_stationary)
+                    event_label, export_csv, is_stationary, log_rows, thresholds_from_config)
 from imu_reader import ImuReader, Sample
 from imu_state import ImuState
 from kinematics import STOPPED, Kinematics
@@ -19,7 +19,7 @@ from kinematics import STOPPED, Kinematics
 HZ = 100
 # the values from the spec, fixed here so the tests do not depend on tuning in config.py
 TH = Thresholds(accel_min=20.0, accel_medium=50.0, accel_hard=100.0,
-                brake_min=20.0, brake_medium=50.0, brake_hard=100.0,
+                brake_min=50.0, brake_medium=100.0, brake_hard=150.0, brake_peak_max=150.0,
                 hyst=0.5, min_duration=0.3, glitch=300.0, glitch_hold=0.3,
                 corner_medium=50.0, corner_hard=100.0, turn=25.0, turn_hyst=0.5,
                 max_duration=5.0, corner_max_duration=5.0, corner_max_deg=360.0, rezero_still=1.0, offset_warn=1.0)
@@ -66,7 +66,7 @@ def test_short_bump_is_no_event():
 
 def test_levels_from_peak_both_types():
     for value, kind, level in ((40, ACCEL, NORMAL), (80, ACCEL, MEDIUM), (140, ACCEL, HARD),
-                               (-40, BRAKE, NORMAL), (-80, BRAKE, MEDIUM), (-140, BRAKE, HARD)):
+                               (-70, BRAKE, NORMAL), (-120, BRAKE, MEDIUM), (-150, BRAKE, HARD)):
         det = EventDetector(thresholds=TH)
         ev = push(det, value)
         assert len(ev) == 1, (value, ev)
@@ -280,13 +280,13 @@ def test_stationary_offset_gives_no_events_and_rezeroes():
         assert abs(imu.accel) < 1.0 and abs(imu.yaw_rate) < 0.5, (imu.accel, imu.yaw_rate)  # ... readings ~0
         assert "az" not in off  # the vertical axis (gravity) is never re-zeroed
 
-        # a real brake right after re-zeroing (-80 cm/s^2 on top of the same offset) is still detected
+        # a real brake right after re-zeroing (-120 cm/s^2 on top of the same offset) is still detected
         t, ev, _ = _drive(reader, imu, det, t, 0.5, -0.62, 32.0, stationary=False)
-        t, ev2, _ = _drive(reader, imu, det, t, 0.8, -0.62 - 0.8, 32.0, stationary=False)
+        t, ev2, _ = _drive(reader, imu, det, t, 0.8, -0.62 - 1.2, 32.0, stationary=False)
         t, ev3, _ = _drive(reader, imu, det, t, 0.5, -0.62, 32.0, stationary=False)
         got = ev + ev2 + ev3
         assert [(e.kind, e.level) for e in got] == [(BRAKE, MEDIUM)], got
-        assert 75 < got[0].peak < 85, got[0]
+        assert 115 < got[0].peak < 125, got[0]
     finally:
         C.IMU_FORWARD_AXIS, C.IMU_YAW_AXIS, C.IMU_FORWARD_SIGN, C.IMU_YAW_SIGN = old
 
@@ -329,8 +329,8 @@ def test_stationary_gate():
     t, ev = feed(det, 0, 2.0, -80.0, yaw=60.0, side=80.0, stationary=True)  # never starts while stopped
     assert ev == [] and det.ongoing is None and det.corner is None
     det = EventDetector(thresholds=TH)
-    t, ev = feed(det, 0, 0.6, -80.0)             # braking ...
-    t, ev2 = feed(det, t, 0.2, -80.0, stationary=True)   # ... into a stop: ends there and is kept
+    t, ev = feed(det, 0, 0.6, -120.0)            # braking ...
+    t, ev2 = feed(det, t, 0.2, -120.0, stationary=True)  # ... into a stop: ends there and is kept
     assert ev == [] and [(e.kind, e.level) for e in ev2] == [(BRAKE, MEDIUM)], ev2
     assert abs(ev2[0].duration - 0.6) < 0.02 and det.ongoing is None
 
@@ -373,7 +373,7 @@ def test_events_over_max_duration_are_discarded():
 # ------------------------------------------------------------------ reset / CSV
 def test_reset_clears_everything():
     det = EventDetector(thresholds=TH)
-    push(det, -140)
+    push(det, -160)
     corner(det, 60.0, side=80.0, t0=3.0)
     feed(det, 6.0, 0.5, 80.0, yaw=60.0)  # both kinds in progress
     det.update(7.0, 500.0, raw=500.0)
@@ -382,23 +382,82 @@ def test_reset_clears_everything():
     assert not det.events and det.ongoing is None and det.corner is None and det.glitches == 0
     assert all(v == 0 for v in det.counts.values()) and det.corner_count() == 0 and det.last_corner is None
     assert det.accel == 0.0 and det.t is None
-    assert push(det, -140, t0=10.0)[0].level == HARD  # works again after the reset
+    assert push(det, -160, t0=10.0)[0].level == HARD  # works again after the reset
 
 
 def test_one_csv_log():
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "events_test.csv")
         det = EventDetector(log_path=path, thresholds=TH)
-        push(det, -80)
+        push(det, -120)
         push(det, 60, t0=3.0)
         corner(det, -90.0, side=110.0, t0=6.0)
         det.close()
         rows = list(csv.reader(open(path, encoding="utf-8")))
     assert rows[0] == ["time", "type", "level", "peak_cms2", "duration_s", "direction", "turn_deg"], rows[0]
     assert not any("speed" in h for h in rows[0])
-    assert rows[1][1:] == ["Braking", "MEDIUM", "80.0", "0.60", "", ""], rows[1]
+    assert rows[1][1:] == ["Braking", "MEDIUM", "120.0", "0.60", "", ""], rows[1]
     assert rows[2][1:] == ["Acceleration", "MEDIUM", "60.0", "0.60", "", ""], rows[2]
     assert rows[3][1:] == ["Cornering", "HARD", "110.0", "1.00", "RIGHT", "90"], rows[3]
+
+
+
+# ------------------------------------------------------------------ braking thresholds 50 / 100 / 150, peak cap
+def test_braking_levels_and_peak_cap():
+    det = EventDetector(thresholds=TH)
+    assert push(det, -40) == [] and det.count(BRAKE) == 0          # under 50: no event
+    for value, level, peak in ((-70, NORMAL, 70), (-120, MEDIUM, 120), (-150, HARD, 150), (-220, HARD, 150)):
+        det = EventDetector(thresholds=TH)
+        ev = push(det, value)
+        assert [(e.kind, e.level, e.peak) for e in ev] == [(BRAKE, level, peak)], (value, ev)
+        assert det.count(BRAKE, level) == 1
+
+
+def test_braking_ends_inside_25():
+    det = EventDetector(thresholds=TH)
+    t, ev = feed(det, 0, 0.5, -80.0)
+    t, ev2 = feed(det, t, 0.3, -30.0)   # 30 > 50 * 0.5: still braking
+    assert ev + ev2 == [] and det.ongoing is not None and det.ongoing.kind == BRAKE
+    t, ev3 = feed(det, t, 0.1, -20.0)   # inside 25: ends
+    assert len(ev3) == 1 and abs(ev3[0].duration - 0.8) < 0.02 and ev3[0].level == NORMAL, ev3
+
+
+def test_capped_braking_in_table_and_csv():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "events_test.csv")
+        det = EventDetector(log_path=path, thresholds=TH)
+        t, _ = feed(det, 0, 0.5, 0.0)
+        t, _ = feed(det, t, 0.5, -220.0)
+        assert det.ongoing.peak == 150 and log_rows(det, 5)[0].peak == 150   # capped while in progress too
+        feed(det, t, 0.5, 0.0)
+        row = log_rows(det, 5)[0]
+        assert (row.kind, row.level, row.peak) == (BRAKE, HARD, 150), row
+        det.close()
+        rows = list(csv.reader(open(path, encoding="utf-8")))
+        assert rows[1][1:4] == ["Braking", "HARD", "150.0"], rows[1]
+        n, xp = export_csv(det, d)
+        assert list(csv.reader(open(xp, encoding="utf-8")))[1][2:5] == ["Braking", "HARD", "150.0"]
+
+
+def test_glitch_filter_unchanged_by_cap():
+    det = EventDetector(thresholds=TH)
+    t, ev = feed(det, 0, 0.5, 0.0)
+    ev += det.update(t, -320.0, raw=-320.0)          # over EVENT_GLITCH: a spike, not a capped brake
+    assert ev == [] and det.glitches == 1 and det.ongoing is None and det._cur is None
+
+
+def test_acceleration_thresholds_unchanged_not_capped():
+    for value, level in ((30, NORMAL), (60, MEDIUM), (110, HARD), (180, HARD)):
+        det = EventDetector(thresholds=TH)
+        ev = push(det, value)
+        assert [(e.kind, e.level, e.peak) for e in ev] == [(ACCEL, level, value)], (value, ev)
+
+
+def test_config_braking_values():
+    assert (C.BRAKE_NORMAL_MIN, C.BRAKE_MEDIUM_MIN, C.BRAKE_HARD_MIN, C.BRAKE_PEAK_MAX) == (50, 100, 150, 150)
+    assert (C.ACCEL_NORMAL_MIN, C.ACCEL_MEDIUM_MIN, C.ACCEL_HARD_MIN) == (20, 50, 100)
+    th = thresholds_from_config()
+    assert th.brake_min * th.hyst == 25 and th.brake_peak_max == 150
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@ Physics: acceleration = speed going up (+), braking = speed going down (-). A dr
 is still accelerating and ~0 is cruising - neither is braking.
 
 - Acceleration event: starts when accel > ACCEL_NORMAL_MIN; braking event: accel < -BRAKE_NORMAL_MIN.
+  A braking peak is capped at BRAKE_PEAK_MAX (stored, shown and logged at most that; reaching it = HARD).
+  Acceleration and cornering peaks are not capped.
   It ends when the value comes back inside EVENT_HYST x its start threshold, and is kept only if it
   lasted >= EVENT_MIN_DURATION_S. Level from the event's peak, separate settings per type:
   NORMAL < *_MEDIUM_MIN <= MEDIUM < *_HARD_MIN <= HARD.
@@ -65,11 +67,11 @@ Thresholds = namedtuple("Thresholds", "accel_min accel_medium accel_hard brake_m
                                       "hyst min_duration glitch glitch_hold "
                                       "corner_medium corner_hard turn turn_hyst "
                                       "max_duration corner_max_duration corner_max_deg rezero_still offset_warn "
-                                      "offset_warn_max gap",
+                                      "offset_warn_max gap brake_peak_max",
                         defaults=(C.CORNER_MEDIUM_MIN, C.CORNER_HARD_MIN, C.TURN_THRESHOLD_DPS,
                                   C.TURN_HYST_FRACTION, C.EVENT_MAX_DURATION_S, C.CORNER_MAX_DURATION_S,
                                   C.CORNER_MAX_DEG, C.REZERO_STILL_S, C.OFFSET_WARN_S, C.OFFSET_WARN_MAX_S,
-                                  C.IMU_GAP_S))
+                                  C.IMU_GAP_S, C.BRAKE_PEAK_MAX))
 
 CSV_HEADER = ["time", "type", "level", "peak_cms2", "duration_s", "direction", "turn_deg"]
 EXPORT_HEADER = ["date"] + CSV_HEADER   # DOWNLOAD CSV: same columns with the date in front
@@ -81,7 +83,7 @@ def thresholds_from_config():
                       C.EVENT_HYST, C.EVENT_MIN_DURATION_S, C.EVENT_GLITCH_CM_S2, C.EVENT_GLITCH_HOLD_S,
                       C.CORNER_MEDIUM_MIN, C.CORNER_HARD_MIN, C.TURN_THRESHOLD_DPS, C.TURN_HYST_FRACTION,
                       C.EVENT_MAX_DURATION_S, C.CORNER_MAX_DURATION_S, C.CORNER_MAX_DEG,
-                      C.REZERO_STILL_S, C.OFFSET_WARN_S, C.OFFSET_WARN_MAX_S, C.IMU_GAP_S)
+                      C.REZERO_STILL_S, C.OFFSET_WARN_S, C.OFFSET_WARN_MAX_S, C.IMU_GAP_S, C.BRAKE_PEAK_MAX)
 
 
 def _seen(kin):
@@ -178,6 +180,7 @@ def export_csv(det, directory, now=None):
                                  (CORNER, (th.corner_medium, th.corner_hard))):
                 for lv, v in zip(CORNER_LEVELS if kind == CORNER else LEVELS, values):
                     w.writerow(["", NAMES[kind], lv, f"{v:g}"])
+            w.writerow(["", NAMES[BRAKE], "peak max", f"{th.brake_peak_max:g}"])
     except BaseException:
         try:
             os.remove(path)   # no half-written file left behind
@@ -379,6 +382,10 @@ class EventDetector:
         sign = 1 if kind == ACCEL else -1
         return sign * accel > (self.th.accel_min if kind == ACCEL else self.th.brake_min) * self.th.hyst
 
+    def _peak(self, kind, value):
+        """Event peak as stored: braking capped at brake_peak_max, acceleration as is."""
+        return min(value, self.th.brake_peak_max) if kind == BRAKE else value
+
     def _update_accel(self, t, accel, wall):
         done = None
         if self._accel_block is not None and not self._inside(self._accel_block, accel):
@@ -390,8 +397,9 @@ class EventDetector:
                 self._cur, self._accel_block = None, c["kind"]
                 self.discarded += 1
             elif self._inside(c["kind"], accel):  # still inside the event
-                if sign * accel > c["peak"]:
-                    c["peak"], c["t_peak"] = sign * accel, t
+                v = self._peak(c["kind"], sign * accel)
+                if v > c["peak"]:        # (capped braking: t_peak = when the cap was first reached)
+                    c["peak"], c["t_peak"] = v, t
             else:                         # event over
                 self._cur = None
                 if self._keep(c, t):
@@ -400,7 +408,7 @@ class EventDetector:
             if accel > self.th.accel_min:
                 self._cur = dict(kind=ACCEL, t0=t, wall=wall, peak=accel, t_peak=t)
             elif accel < -self.th.brake_min:
-                self._cur = dict(kind=BRAKE, t0=t, wall=wall, peak=-accel, t_peak=t)
+                self._cur = dict(kind=BRAKE, t0=t, wall=wall, peak=self._peak(BRAKE, -accel), t_peak=t)
         return done
 
     def _update_corner(self, t, dt, accel, side, yaw_rate, wall, cam_yaw):

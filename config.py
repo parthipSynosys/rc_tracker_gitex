@@ -69,9 +69,10 @@ IMU_YAW_SIGN = 1            # set -1 if LEFT and RIGHT come out swapped
 ACCEL_NORMAL_MIN = 20.0     # speeding up harder than this starts an acceleration event
 ACCEL_MEDIUM_MIN = 50.0     # event peak from here = MEDIUM acceleration
 ACCEL_HARD_MIN = 100.0      # event peak from here = HARD acceleration
-BRAKE_NORMAL_MIN = 20.0     # braking harder than this starts a braking event
-BRAKE_MEDIUM_MIN = 50.0     # event peak from here = MEDIUM braking
-BRAKE_HARD_MIN = 100.0      # event peak from here = HARD braking
+BRAKE_NORMAL_MIN = 50.0     # braking harder than this starts a braking event (ends inside EVENT_HYST x this)
+BRAKE_MEDIUM_MIN = 100.0    # event peak from here = MEDIUM braking
+BRAKE_HARD_MIN = 150.0      # event peak from here = HARD braking (keep <= BRAKE_PEAK_MAX)
+BRAKE_PEAK_MAX = 150.0      # braking peaks are capped here (table, CSV, export); reaching it = HARD
 EVENT_HYST = 0.5            # an event ends when the accel falls inside this fraction of its start threshold
 EVENT_MIN_DURATION_S = 0.3  # shorter events are bumps, not braking / accelerating
 EVENT_GLITCH_CM_S2 = 300.0  # raw readings bigger than this are spikes and are ignored

@@ -8,6 +8,8 @@ then through the event detector with low "probe" thresholds to collect every pus
 For each type (ACCEL = speeding up, BRAKE = slowing down):
 - *_NORMAL_MIN = 2 x the noise at rest on that side (99th percentile, at least 5)
 - *_MEDIUM_MIN = median event peak, *_HARD_MIN = 90th percentile event peak
+Braking peaks are measured uncapped here; the output says how many are above BRAKE_PEAK_MAX (shown as that
+value in the app) and warns if a suggested BRAKE_HARD_MIN is above the cap (HARD could never be reached).
 Drive normally with gentle and hard starts and stops for a useful result. config.py is never changed.
 """
 import csv
@@ -84,7 +86,8 @@ def main(args):
     probe = {k: max(2 * (percentile(v, 99) or 0.0), 5.0) for k, v in side.items()}
 
     th = Thresholds(probe[ACCEL], 1e9, 1e9, probe[BRAKE], 1e9, 1e9,
-                    C.EVENT_HYST, C.EVENT_MIN_DURATION_S, glitch, C.EVENT_GLITCH_HOLD_S)
+                    C.EVENT_HYST, C.EVENT_MIN_DURATION_S, glitch, C.EVENT_GLITCH_HOLD_S,
+                    brake_peak_max=float("inf"))   # real peaks, so the percentiles are not cut at the cap
     peaks = {ACCEL: [], BRAKE: []}
     for _, r in runs:
         det = EventDetector(thresholds=th)
@@ -118,6 +121,13 @@ def main(args):
             name = f"{kind}_{lv}_MIN"
             txt = f"{val:g}" if val is not None else f"keep (fewer than {MIN_EVENTS} events)"
             print(f"  {name:<17} = {txt:<32} # now {getattr(C, name):g}")
+        if kind == BRAKE:
+            cap = C.BRAKE_PEAK_MAX
+            over = sum(1 for p in v if p > cap)
+            print(f"  {'BRAKE_PEAK_MAX':<17} = {'keep':<32} # now {cap:g}  ({over} of {len(v)} braking peaks above it)")
+            if (hard if hard is not None else C.BRAKE_HARD_MIN) > cap:
+                print(f"WARNING: BRAKE_HARD_MIN above BRAKE_PEAK_MAX ({cap:g}): braking peaks are capped there, "
+                      "so HARD could never be reached. Keep BRAKE_HARD_MIN <= BRAKE_PEAK_MAX.")
 
     if n_glitch > 0.02 * n_all:
         print("WARNING: many spikes: check the mounting (IMU_FORWARD_AXIS) and the cable / board fixing.")
