@@ -68,6 +68,38 @@ speed and distance. Angle, speed and distance are added up from the sensor over 
 and are marked **(est.)**. The speed estimate goes back to 0 whenever the car stands still. If MOVING says YES
 while the car is still, raise `IMU_MOVING_STD`. Sensor readings are logged to `logs/imu/imu_<datetime>.csv`.
 
+## ESP32 firmware
+Three changes to the TCP sketch make the connection recover by itself and give the PC the ESP32's own
+clock. Edit them in the Arduino IDE and upload again (the PC side needs no change: the reader already
+understands both line formats and applies its calibration to both).
+
+**1. Accept a new client** (the PC after a reconnect) instead of serving a dead one. In `loop()`:
+
+```cpp
+if (tcp.hasClient()) { if (client) client.stop(); client = tcp.available(); client.setNoDelay(true); }
+```
+
+**2. Keep WiFi up and fast.** In `setup()`, after `WiFi.begin(...)`:
+
+```cpp
+WiFi.setAutoReconnect(true); WiFi.setSleep(false);
+```
+
+**3. Send the device clock.** Send each reading as
+
+```
+IMU,<seq>,<millis>,ax,ay,az,gx,gy,gz
+```
+
+instead of `AccX:...,AccY:...`, where `<seq>` is a counter that goes up by one per reading and
+`<millis>` is `millis()`. Event durations and the smoothing then use the ESP32 clock, so WiFi delays
+no longer stretch or squeeze them. A gap in `<seq>` counts as lost readings, and a smaller `<seq>` or
+`<millis>` counts as an ESP32 restart. Both are handled without restarting `monitor.py`.
+
+With the PC's `IMU_TCP_IDLE_S = 3`, a dead connection is noticed within 3 s. The PC prints every
+disconnect and reconnect with the time, and the data view shows **RECONNECTING**. The calibration is
+kept across reconnects.
+
 ## Keys
 | Script | Keys |
 |---|---|

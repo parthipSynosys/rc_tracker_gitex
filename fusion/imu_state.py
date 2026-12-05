@@ -81,8 +81,10 @@ class ImuState:
         a = forward_ms2 * 100.0  # m/s^2 -> cm/s^2, same unit as the camera values
         self.raw = a
         self.side_raw = side_ms2 * 100.0
-        if self._times and t < self._times[-1]:  # device clock restarted
+        if self.t is not None and t < self.t:  # device clock restarted (ESP32 reboot): drop the old-clock windows
             self._times.clear()
+            self._win.clear()
+            self._still_since = self._calm_since = None
         self._times.append(t)
         while t - self._times[0] > 2.0:
             self._times.popleft()

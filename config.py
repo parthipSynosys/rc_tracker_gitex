@@ -43,9 +43,11 @@ MOTION_SOURCE = "sensor"
 IMU_ENABLED = True          # False = do not listen for the sensor at all
 IMU_HOST = "192.168.2.92"   # ESP32 TCP server (telnet sketch, "AccX:..." lines). None = old UDP broadcast firmware
 IMU_TCP_PORT = 23           # TCP port of the ESP32 server (WiFiServer tcp(23))
-IMU_TCP_IDLE_S = 10.0       # TCP mode: no data for this long = drop the connection and reconnect
+IMU_TCP_IDLE_S = 3.0        # TCP mode: no data for this long = dead connection, reconnect (calibration is kept)
 IMU_CALIBRATE_S = 2.0      # TCP mode: average this long after connecting (car STILL) and subtract the offset
 IMU_PORT = 4210             # UDP port; must match PC_PORT in the ESP32 program (only when IMU_HOST = None)
+IMU_GAP_S = 1.0             # sensor clock jumps back (millis() restart) or skips more than this: events in progress dropped
+IMU_LOG_FLUSH_S = 1.0       # write the sensor log (logs/imu/imu_*.csv) to disk at least this often (s)
 IMU_TIMEOUT_S = 3.0         # no reading for this long = sensor disconnected -> NO SENSOR (WiFi pings spike to ~1 s, so allow 3 s)
 IMU_MIN_SAMPLES = 10        # readings needed after (re)connecting before the sensor is used
 IMU_FILTER_S = 0.15         # smoothing time (s): bigger = calmer but slower to react
@@ -87,6 +89,11 @@ CORNER_MAX_DEG = 360.0      # corners that turned more than this are discarded
 # No events start while standing still. The resting offsets (tilt, gyro drift) are re-measured automatically.
 REZERO_STILL_S = 1.0        # standing still this long before the sensor offsets are re-zeroed
 REZERO_RATE = 0.5           # 1/s: how fast the offsets follow while re-zeroing (0.5 = about 2 s to settle)
+STILL_MAX_ROT_DPS = 5.0     # marker seen: camera STOPPED only counts as standing still if the marker turns slower than this
+STILL_ROT_WINDOW_S = 0.5    # the marker's turn rate is measured over this window (s)
+REZERO_MAX_GYRO_DPS = 8.0   # re-zero step skips the gyro if it reads more than this (unless the camera proves standstill)
+REZERO_MAX_ACCEL = 40.0     # cm/s^2: re-zero step skips the accel axes above this (same exception)
+OFFSET_WARN_MAX_S = 5.0     # the SENSOR OFFSET warning clears after this at the latest (also as soon as the car moves)
 OFFSET_WARN_S = 1.0         # standing still but accel / turn rate above the event thresholds this long -> SENSOR OFFSET
 
 # ---------------------------------------------------------------- track following
@@ -108,6 +115,7 @@ TRAIL_MAX = 600             # number of past positions kept for the map trail
 TRAIL_COLOR = (255, 130, 0) # colour of the driven path (trajectory) on the map, in B,G,R order (blue)
 TRAIL_WIDTH = 8             # width of the driven path on the map (was 18)
 TRAIL_OPACITY = 0.5         # 0 = invisible ... 1 = solid
+LIVE_DEADBAND_CM_S2 = 5.0   # live accel display: smaller values show "0" (no ACCEL / BRAKE flicker at idle)
 ACCEL_BAR_MAX = 100.0       # cm/s^2 shown at the end of the acceleration bar
 SHOW_DASHBOARD = True       # False = camera window only
 FULLSCREEN = False          # False = separate windows (see SEPARATE_DATA_WINDOW); True = one full-screen window (v switches view)

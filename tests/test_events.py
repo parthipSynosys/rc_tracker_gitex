@@ -238,7 +238,8 @@ def test_cornering_detected_with_marker_lost():
 # ------------------------------------------------------------------ standing still / sensor offset / limits
 def _drive(reader, imu, det, t, secs, ax, gz, stationary, ay=0.0, vib=0.0):
     """Raw sensor readings (m/s^2, deg/s; forward = X, yaw = Z, sideways = Y) through the whole chain:
-    reader offsets -> ImuState -> EventDetector, re-zeroing like monitor.py. Returns (t, events, warning seen)."""
+    reader offsets -> ImuState -> EventDetector, re-zeroing like monitor.py. Returns (t, events, warning seen).
+    stationary True/False = the camera sees the marker (STOPPED, not rotating / moving); None = off camera."""
     got, warned = [], False
     for i in range(int(round(secs * HZ))):
         v = vib if i % 2 else -vib   # motor vibration (alternating)
@@ -246,10 +247,11 @@ def _drive(reader, imu, det, t, secs, ax, gz, stationary, ay=0.0, vib=0.0):
         imu.feed(s)
         if imu.ready:
             still = stationary if stationary is not None else imu.still
+            moving = (stationary is False) or (stationary is None and not imu.still)
             got += det.update(t, imu.accel, imu.raw, 1_700_000_000.0 + t, yaw_rate=imu.yaw_rate, side=imu.side,
-                              side_raw=imu.side_raw, stationary=still)
+                              side_raw=imu.side_raw, stationary=still, moving=moving)
             if still and det.rezero_due:
-                reader.rezero(s)
+                reader.rezero(s, confirmed=stationary is True)   # camera-confirmed standstill
             warned |= det.offset_warning
         t += 1 / HZ
     return t, got, warned
@@ -290,13 +292,18 @@ def test_stationary_offset_gives_no_events_and_rezeroes():
 
 
 def test_offset_off_camera_uses_vibration_only():
-    """Marker lost: standing still comes from ImuState.still (no vibration) - the gyro bias can't hide it."""
+    """Marker lost: standing still comes from ImuState.still (no vibration) - the gyro bias can't hide it.
+    Off camera nothing proves the car is still, so only small offsets are re-zeroed (REZERO_MAX_*): a big
+    -62 cm/s^2 / 32 deg/s one stays, gives no events, and the warning comes and goes (OFFSET_WARN_MAX_S)."""
     old = _saved_mounting()
     try:
         reader, imu, det = _chain()
         t, ev, warned = _drive(reader, imu, det, 0.0, 15.0, -0.62, 32.0, stationary=None)
-        assert ev == [] and warned and imu.still and not det.offset_warning, (ev, warned)
-        assert abs(imu.accel) < 1.0 and abs(imu.yaw_rate) < 0.5, (imu.accel, imu.yaw_rate)
+        assert ev == [] and warned and imu.still, (ev, warned)
+        assert "gz" not in reader.offsets and "ax" not in reader.offsets, reader.offsets   # too big off camera
+        reader, imu, det = _chain()                                                        # a small offset ...
+        t, ev, warned = _drive(reader, imu, det, 0.0, 15.0, -0.25, 6.0, stationary=None)
+        assert ev == [] and abs(imu.accel) < 1.0 and abs(imu.yaw_rate) < 0.5, (imu.accel, imu.yaw_rate)  # ... goes
         t, ev, _ = _drive(reader, imu, det, t, 1.0, 0.0, 0.0, stationary=None, vib=0.3)    # driving: vibration
         assert not imu.still and det.rezero_due is False
         off = reader.offsets
@@ -353,11 +360,13 @@ def test_events_over_max_duration_are_discarded():
     t, ev5 = feed(det, t, 0.5, 0.0)
     assert ev4 + ev5 == [] and det.count(BRAKE) == 0
 
+    # off camera: a corner ends at the limit (discarded), and a new one may start straight away
     det = EventDetector(thresholds=TH)
     ev = corner(det, 30.0, side=80.0, secs=6.0)  # 6 s corner, 180 deg: too long
-    assert corners(ev) == [] and det.discarded == 1
+    assert det.discarded == 1 and all(e.duration <= 5.0 for e in corners(ev)), ev
+    assert [round(e.duration) for e in corners(ev)] == [1], ev   # the last second is a new corner
     ev = corner(det, 100.0, side=80.0, secs=4.0, t0=20.0)  # 400 deg in 4 s: too much turn
-    assert corners(ev) == [] and det.discarded == 2 and det.corner_count() == 0
+    assert det.discarded == 2 and all(e.angle <= 360 for e in corners(ev)), ev
     assert len(corners(corner(det, 90.0, side=80.0, t0=40.0))) == 1   # a normal corner still counts
 
 

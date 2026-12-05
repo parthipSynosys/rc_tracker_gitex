@@ -25,8 +25,8 @@ import numpy as np
 
 import config as C
 import dashboard
-from events import EventDetector, event_label, is_stationary
-from imu_reader import ImuReader
+from events import EventDetector, camera_turn, event_label, is_moving, is_stationary
+from imu_reader import ImuReader, stamp
 from imu_state import ImuState
 from kinematics import Kinematics, IMU, STRAIGHT, marker_facing
 from track import Track, draw_track
@@ -63,6 +63,8 @@ class Monitor:
         self.imu_reader = ImuReader() if C.IMU_ENABLED else None
         self.imu = ImuState()
         self._offset_warned = False
+        self._pause_reason = None
+        self._imu_flushed = None       # t_pc of the last sensor-log flush
         self.events = EventDetector(os.path.join(C.IMU_LOG_DIR, f"events_{datetime.now():%Y%m%d_%H%M%S}.csv"))
         self._imu_connected = False
         self._imu_csv_file = self._imu_csv = None
@@ -223,32 +225,43 @@ class Monitor:
             self.kin.imu = None
             return
         reversing = self.kin.reversing
+        k = self.kin
+        seen = k.pos_px is not None
+        cam_yaw = camera_turn(k)     # marker turn rate (deg/s), None off camera
         now_pc, now_wall = time.perf_counter(), time.time()
         for s in self.imu_reader.read():
             self.imu.feed(s)
             self._log_imu(s)
             if self.imu.ready:  # acceleration / braking / cornering events (sensor only)
                 i, ev = self.imu, self.events
-                still = is_stationary(self.kin, i)   # camera STOPPED, or no vibration off camera
+                still = is_stationary(k, i)   # camera STOPPED + marker not rotating, or no vibration off camera
                 for e in ev.update(i.t, i.accel, i.raw, now_wall - (now_pc - s.t_pc), reversing,
-                                   yaw_rate=i.yaw_rate, side=i.side, side_raw=i.side_raw, stationary=still):
+                                   yaw_rate=i.yaw_rate, side=i.side, side_raw=i.side_raw, stationary=still,
+                                   moving=is_moving(k, i), cam_yaw=cam_yaw):
                     print(f"EVENT {e.start}  {event_label(e)} {e.level}  peak {e.peak:.0f} cm/s2  {e.duration:.1f} s")
-                if still and ev.rezero_due:          # standing still long enough: remove tilt / gyro drift
-                    self.imu_reader.rezero(s)
+                if still and ev.rezero_due:   # standing still long enough: remove tilt / gyro drift
+                    self.imu_reader.rezero(s, confirmed=seen)   # camera-confirmed: large offsets may go too
                 if ev.offset_warning != self._offset_warned:
                     self._offset_warned = ev.offset_warning
-                    print("SENSOR OFFSET - re-zeroing (car standing still but the sensor reads motion)"
-                          if ev.offset_warning else "Sensor offset settled.")
+                    print(f"[{stamp()}] " + ("SENSOR OFFSET - re-zeroing (car standing still but the sensor reads motion)"
+                                             if ev.offset_warning else "Sensor offset warning cleared."))
         connected = self.imu_reader.connected
         if connected != self._imu_connected:
             self._imu_connected = connected
             if connected:
-                print(f"Sensor connected ({self.imu_reader.device}).")
-            else:
-                print("Sensor disconnected - accelerating / braking / turning show NO SENSOR until it is back.")
+                print(f"[{stamp()}] Sensor connected ({self.imu_reader.device}).")
+                self.events.disconnected = False
+            elif self.events.t is not None or self.imu.samples:   # it was sending before: reconnecting
+                print(f"[{stamp()}] Sensor disconnected - RECONNECTING; accelerating / braking / turning show "
+                      "NO SENSOR until it is back.")
                 self.imu.reset()
                 self.events.cancel()
+                self.events.disconnected = True
         self.kin.imu = self.imu if connected else None
+        reason = self.events.pause_reason
+        if reason != self._pause_reason:
+            self._pause_reason = reason
+            print(f"[{stamp()}] Events " + (f"paused - {reason}" if reason else "resumed"))
 
     def _log_imu(self, s):
         if self._imu_csv is None:
@@ -262,6 +275,33 @@ class Monitor:
         self._imu_csv.writerow([f"{s.t_pc - self._t_start:.3f}", f"{s.t_dev:.3f}", s.ax, s.ay, s.az, s.gx, s.gy, s.gz,
                                 f"{i.accel:.1f}", f"{i.yaw_rate:.1f}", i.motion, i.turn,
                                 int(i.moving), f"{i.heading:.1f}", f"{i.speed:.1f}", f"{i.distance:.1f}"])
+        if self._imu_flushed is None or not 0 <= s.t_pc - self._imu_flushed < C.IMU_LOG_FLUSH_S:
+            self._imu_csv_file.flush()       # at least once per IMU_LOG_FLUSH_S: a crash loses <= 1 s
+            self._imu_flushed = s.t_pc
+
+    def close_logs(self):
+        """Close every log file (safe to call more than once)."""
+        for f in (self._csv_file, self._imu_csv_file):
+            if f is not None:
+                try:
+                    f.close()
+                except OSError:
+                    pass
+        self._csv_file = self._csv = self._imu_csv_file = self._imu_csv = None
+        self.events.close()
+
+    def _windows_closed(self):
+        """True when the user closed a window with its X button."""
+        if self.fullscreen:
+            names = (FULL_WIN,)
+        elif C.SEPARATE_DATA_WINDOW:
+            names = (CAM_WIN, MAP_WIN, DATA_WIN)
+        else:
+            names = (CAM_WIN,) + ((DASH_WIN,) if C.SHOW_DASHBOARD else ())
+        try:
+            return any(cv2.getWindowProperty(n, cv2.WND_PROP_VISIBLE) < 1 for n in names)
+        except cv2.error:
+            return True
 
     def _draw_camera(self, frame, det, info):
         if self.track is not None:
@@ -346,13 +386,14 @@ class Monitor:
                 det, info = self.process(frame, t)
                 self._display(frame, info)
                 k = cv2.waitKey(1) & 0xFF
-                if k in (ord("q"), 27):
+                if k in (ord("q"), 27) or self._windows_closed():
                     break
                 elif k == ord("r"):
                     self.reset()
                 elif k == ord("f"):
                     self.fullscreen = not self.fullscreen
                     self._setup_windows()
+                    self._display(frame, info)   # draw the new windows before they are checked for closing
                 elif k in (ord("v"), 9) and self.fullscreen:  # v or Tab
                     self.view = VIEWS[(VIEWS.index(self.view) + 1) % len(VIEWS)]
                 elif k == ord("m"):
@@ -364,16 +405,15 @@ class Monitor:
                             cv2.destroyWindow(MAP_WIN)
         except KeyboardInterrupt:
             pass
-        finally:
-            self.tracker.release()
-            if self.imu_reader is not None:
-                self.imu_reader.stop()
-            if self._csv_file:
-                self._csv_file.close()
-            if self._imu_csv_file:
-                self._imu_csv_file.close()
-            self.events.close()
-            cv2.destroyAllWindows()
+        finally:   # also on Ctrl+C, window close and errors: every log is closed cleanly
+            try:
+                self.tracker.release()
+                if self.imu_reader is not None:
+                    self.imu_reader.stop()
+            finally:
+                self.close_logs()
+                cv2.destroyAllWindows()
+                print(f"[{stamp()}] Logs closed.")
         return 0
 
 

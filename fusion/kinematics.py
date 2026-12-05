@@ -114,6 +114,9 @@ class Kinematics:
         self.sensor_ok = False   # True while the sensor is sending (only matters when source is IMU)
         self._hd = deque()       # (t, unwrapped heading) for the camera turn rate
         self._hd_raw = None
+        self.facing_rate = None  # deg/s, + = left: how fast the marker itself rotates (None = unknown / lost)
+        self._fc = deque()       # (t, unwrapped facing angle) for facing_rate
+        self._fc_raw = None
         self.reversing = False   # last known direction; kept while the marker is lost
         self._rev_since = None   # when the other direction was first seen (REVERSE_HOLD_S)
 
@@ -177,6 +180,7 @@ class Kinematics:
         if speed_valid and self.speed > C.STOP_SPEED:
             self.heading = math.atan2(self.vy, self.vx)
         self._camera_turn(t, speed_valid)
+        self._facing_turn(t, facing)
         self._update_direction(t, speed_valid, facing)
 
         sensor_motion = None
@@ -211,6 +215,7 @@ class Kinematics:
         self.pos_px = None
         self._hd.clear()
         self._hd_raw = None
+        self._facing_turn(t, None)
         self._rev_since = None  # direction: keep the last known one until the marker is seen again
         if sensor:
             imu = self.imu
@@ -297,6 +302,28 @@ class Kinematics:
         else:
             self.yaw_rate = 0.0
         self.turn = next_turn(self.turn, self.yaw_rate, C.TURN_THRESHOLD_DPS)
+
+    def _facing_turn(self, t, facing):
+        """Turn rate of the marker itself over STILL_ROT_WINDOW_S. Unlike the direction of travel it also
+        works at (almost) zero speed, so it tells turning on the spot apart from standing still."""
+        if facing is None:
+            self._fc.clear()
+            self._fc_raw, self.facing_rate = None, None
+            return
+        if self._fc_raw is None or not self._fc:
+            unwrapped = facing
+        else:
+            d = (facing - self._fc_raw + math.pi) % (2 * math.pi) - math.pi
+            unwrapped = self._fc[-1][1] + d
+        self._fc_raw = facing
+        self._fc.append((t, unwrapped))
+        while self._fc and t - self._fc[0][0] > C.STILL_ROT_WINDOW_S:
+            self._fc.popleft()
+        if len(self._fc) >= 3 and self._fc[-1][0] - self._fc[0][0] >= 0.3 * C.STILL_ROT_WINDOW_S:
+            rate = lsq_slope([p[0] for p in self._fc], [p[1] for p in self._fc])
+            self.facing_rate = -math.degrees(rate)  # image y points down: a growing angle is a right turn
+        else:
+            self.facing_rate = None
 
     def _log(self, t):
         self.history.append((t, self.speed, self.accel, self.state))

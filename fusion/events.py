@@ -2,8 +2,8 @@
 
 Fed one reading at a time by monitor.py with ImuState values: the smoothed forward acceleration
 (cm/s^2, + = speeding up), the smoothed sideways acceleration (cm/s^2), the smoothed turn rate
-(deg/s, + = left), their timestamp and whether the car is REVERSING. Sensor only: no camera speed,
-so events work the same with the marker seen or lost.
+(deg/s, + = left), their timestamp and whether the car is REVERSING. The event values come from the
+sensor only; the camera only says whether the car stands still / clearly moves / turns (gates below).
 
 Physics: acceleration = speed going up (+), braking = speed going down (-). A drop from +15 to +10
 is still accelerating and ~0 is cruising - neither is braking.
@@ -17,19 +17,22 @@ is still accelerating and ~0 is cruising - neither is braking.
   inside TURN_HYST_FRACTION x the turn threshold, or the acceleration inside EVENT_HYST x
   CORNER_MEDIUM_MIN. Kept only if it lasted >= EVENT_MIN_DURATION_S. MEDIUM, or HARD from
   CORNER_HARD_MIN; no NORMAL level (turning gently is not an event). The turn angle is the turn rate
-  added up over the event only (short, so the gyro drift does not matter).
-  Cornering runs on its own: an acceleration / braking event during a corner still counts as well.
+  added up over the event only. Cornering runs on its own: an acceleration / braking event during a
+  corner still counts as well.
 - No events while REVERSING (the forward axis reads backwards then); one in progress is dropped.
-- Standing still (camera STOPPED with the marker seen, else no motor vibration - see is_stationary()):
+- Standing still (is_stationary(): camera STOPPED and the marker not rotating, else no motor vibration):
   no event starts, and one in progress ends there (kept or not by the usual rules). After REZERO_STILL_S
   of standing still `rezero_due` is True: monitor.py then lets imu_reader re-measure the resting offsets.
-  Standing still with the accel / turn rate above the event start thresholds for OFFSET_WARN_S =
-  `offset_warning` (SENSOR OFFSET - re-zeroing): no events until the values settle while standing still.
-- Plausibility: acceleration / braking events longer than EVENT_MAX_DURATION_S and corners longer than
-  CORNER_MAX_DURATION_S or turning more than CORNER_MAX_DEG are discarded (a sensor offset, not driving);
-  a new one of that kind only starts once the value has dropped back first.
-- Readings whose raw forward or sideways accel is bigger than EVENT_GLITCH_CM_S2 are ignored, and so
-  is the smoothed tail of that spike for EVENT_GLITCH_HOLD_S.
+- Offset warning: standing still with the accel / turn rate above the event start thresholds for
+  OFFSET_WARN_S (SENSOR OFFSET - re-zeroing) pauses events. It clears when the values settle at rest,
+  as soon as the car clearly moves (is_moving()), and after OFFSET_WARN_MAX_S at the latest.
+- Plausibility: acceleration / braking events longer than EVENT_MAX_DURATION_S are discarded (a sensor
+  offset, not driving) and a new one only starts once the value has dropped back first. Corners longer
+  than CORNER_MAX_DURATION_S or turning more than CORNER_MAX_DEG are fine while the camera sees the car
+  turn the same way (long bends on the oval); without that confirmation the corner ends at the limit
+  (discarded unless the camera confirmed it beyond the limit) and a new one may start straight away.
+- Sensor clock: a jump back (millis() restart) or a gap > IMU_GAP_S drops the events in progress and
+  restarts the timers, so nothing hangs on the old clock.
 """
 import csv
 import os
@@ -46,21 +49,27 @@ NORMAL, MEDIUM, HARD = "NORMAL", "MEDIUM", "HARD"
 LEVELS = (NORMAL, MEDIUM, HARD)
 CORNER_LEVELS = (MEDIUM, HARD)
 LEFT, RIGHT = "LEFT", "RIGHT"
+PAUSE_OFFSET, PAUSE_DISCONNECTED, PAUSE_REVERSING = ("sensor offset (re-zeroing)", "sensor disconnected",
+                                                     "reversing")
 
 # start: wall-clock "HH:MM:SS.s" | kind: ACCEL / BRAKE / CORNER | peak: cm/s^2, always positive | duration: s
 # direction: LEFT / RIGHT, angle: degrees turned (positive) - both None for ACCEL / BRAKE
 # t_start / t_peak / t_end: sample clock (s)
 Event = namedtuple("Event", "start kind level peak duration direction angle t_start t_peak t_end")
-Ongoing = namedtuple("Ongoing", "kind level peak elapsed")
-CornerOngoing = namedtuple("CornerOngoing", "direction level peak angle elapsed")
+Ongoing = namedtuple("Ongoing", "kind level peak elapsed start")
+CornerOngoing = namedtuple("CornerOngoing", "direction level peak angle elapsed start")
+# one EVENT LOG table row; ongoing = still in progress (drawn dimmed at the top)
+Row = namedtuple("Row", "start kind label level peak duration ongoing")
 
 Thresholds = namedtuple("Thresholds", "accel_min accel_medium accel_hard brake_min brake_medium brake_hard "
                                       "hyst min_duration glitch glitch_hold "
                                       "corner_medium corner_hard turn turn_hyst "
-                                      "max_duration corner_max_duration corner_max_deg rezero_still offset_warn",
+                                      "max_duration corner_max_duration corner_max_deg rezero_still offset_warn "
+                                      "offset_warn_max gap",
                         defaults=(C.CORNER_MEDIUM_MIN, C.CORNER_HARD_MIN, C.TURN_THRESHOLD_DPS,
                                   C.TURN_HYST_FRACTION, C.EVENT_MAX_DURATION_S, C.CORNER_MAX_DURATION_S,
-                                  C.CORNER_MAX_DEG, C.REZERO_STILL_S, C.OFFSET_WARN_S))
+                                  C.CORNER_MAX_DEG, C.REZERO_STILL_S, C.OFFSET_WARN_S, C.OFFSET_WARN_MAX_S,
+                                  C.IMU_GAP_S))
 
 CSV_HEADER = ["time", "type", "level", "peak_cms2", "duration_s", "direction", "turn_deg"]
 
@@ -71,15 +80,33 @@ def thresholds_from_config():
                       C.EVENT_HYST, C.EVENT_MIN_DURATION_S, C.EVENT_GLITCH_CM_S2, C.EVENT_GLITCH_HOLD_S,
                       C.CORNER_MEDIUM_MIN, C.CORNER_HARD_MIN, C.TURN_THRESHOLD_DPS, C.TURN_HYST_FRACTION,
                       C.EVENT_MAX_DURATION_S, C.CORNER_MAX_DURATION_S, C.CORNER_MAX_DEG,
-                      C.REZERO_STILL_S, C.OFFSET_WARN_S)
+                      C.REZERO_STILL_S, C.OFFSET_WARN_S, C.OFFSET_WARN_MAX_S, C.IMU_GAP_S)
+
+
+def _seen(kin):
+    return kin is not None and kin.pos_px is not None
+
+
+def camera_turn(kin):
+    """Turn rate the camera sees (deg/s, + = left, from the marker's facing angle), None off camera / unknown."""
+    return getattr(kin, "facing_rate", None) if _seen(kin) else None
 
 
 def is_stationary(kin, imu):
-    """Car standing still: the camera says STOPPED while it sees the marker; off camera, the sensor feels
-    no motor vibration (ImuState.still - vibration only, so a gyro bias or tilt can't fake motion)."""
-    if kin is not None and kin.pos_px is not None:
-        return kin.state == STOPPED
+    """Car standing still. Marker seen: camera STOPPED and the marker not rotating (turning on the spot or
+    crawling round a bend is real motion the gyro feels). Off camera: the sensor feels no motor vibration
+    (ImuState.still - vibration only, so a gyro bias or tilt can't fake motion)."""
+    if _seen(kin):
+        rot = camera_turn(kin)
+        return kin.state == STOPPED and (rot is None or abs(rot) < C.STILL_MAX_ROT_DPS)
     return imu is not None and imu.still
+
+
+def is_moving(kin, imu):
+    """Car clearly moving: camera speed above the STOPPED band, or motor vibration on the sensor."""
+    if _seen(kin) and kin.speed > C.STOP_SPEED + C.STOP_HYST:
+        return True
+    return imu is not None and not imu.still
 
 
 def level_of(kind, peak, th=None):
@@ -104,12 +131,33 @@ def event_label(e):
     return NAMES[e.kind]
 
 
+def log_rows(det, n):
+    """The EVENT LOG table: events in progress first (newest corner, then acceleration / braking),
+    then finished events newest first; at most n rows."""
+    rows = []
+    if det is None:
+        return rows
+    c = det.corner
+    if c is not None:
+        rows.append(Row(c.start, CORNER, f"{NAMES[CORNER]} {c.direction} {c.angle:.0f} deg", c.level, c.peak,
+                        c.elapsed, True))
+    o = det.ongoing
+    if o is not None:
+        rows.append(Row(o.start, o.kind, NAMES[o.kind], o.level, o.peak, o.elapsed, True))
+    for e in det.events:
+        if len(rows) >= n:
+            break
+        rows.append(Row(e.start, e.kind, event_label(e), e.level, e.peak, e.duration, False))
+    return rows[:n]
+
+
 class EventDetector:
     def __init__(self, log_path=None, thresholds=None):
         """log_path: the one CSV that every finished event is appended to (None = no file)."""
         self.th = thresholds or thresholds_from_config()
         self.log_path = log_path
         self._file = self._csv = None
+        self.disconnected = False         # set by monitor.py while the sensor is gone
         self.reset()
 
     def reset(self):
@@ -123,39 +171,52 @@ class EventDetector:
         self.glitches = 0                 # readings ignored as spikes
         self.discarded = 0                # events thrown away as implausible (too long / too much turn)
         self.offset_warning = False       # standing still but the sensor reads motion: offset, re-zeroing
+        self.reversing = False            # latest reading was taken while REVERSING
         self._cur = None                  # acceleration / braking event in progress (dict)
         self._corner = None               # cornering event in progress (dict)
         self._accel_block = None          # ACCEL / BRAKE: discarded as too long, no new one until it drops
-        self._corner_block = False        # same for cornering
         self._glitch_until = None
         self._still_since = None          # start of the current standing-still stretch
         self._offset_since = None         # standing still with offset-like values since
+        self._warn_since = None           # offset warning shown since
 
     # ------------------------------------------------------------ live info
     @property
     def ongoing(self):
-        """Ongoing(kind, level so far, peak so far, elapsed s) of the acceleration / braking event in
+        """Ongoing(kind, level so far, peak so far, elapsed s, start) of the acceleration / braking event in
         progress once it has lasted EVENT_MIN_DURATION_S, else None."""
         c = self._cur
         if c is None or self.t is None or self.t - c["t0"] < self.th.min_duration:
             return None
-        return Ongoing(c["kind"], level_of(c["kind"], c["peak"], self.th), c["peak"], self.t - c["t0"])
+        return Ongoing(c["kind"], level_of(c["kind"], c["peak"], self.th), c["peak"], self.t - c["t0"],
+                       wall_str(c["wall"]))
 
     @property
     def corner(self):
-        """CornerOngoing(direction, level, peak, angle deg, elapsed s) of the cornering event in progress
+        """CornerOngoing(direction, level, peak, angle deg, elapsed s, start) of the cornering event in progress
         once it has lasted EVENT_MIN_DURATION_S, else None."""
         c = self._corner
         if c is None or self.t is None or self.t - c["t0"] < self.th.min_duration:
             return None
-        return CornerOngoing(LEFT if c["angle"] >= 0 else RIGHT, level_of(CORNER, c["peak"], self.th),
-                             c["peak"], abs(c["angle"]), self.t - c["t0"])
+        return CornerOngoing(LEFT if c["sign"] > 0 else RIGHT, level_of(CORNER, c["peak"], self.th),
+                             c["peak"], abs(c["angle"]), self.t - c["t0"], wall_str(c["wall"]))
 
     @property
     def rezero_due(self):
         """True once the car has been standing still for REZERO_STILL_S (re-zero the sensor offsets now)."""
         return (self._still_since is not None and self.t is not None
                 and self.t - self._still_since >= self.th.rezero_still)
+
+    @property
+    def pause_reason(self):
+        """Why no events can come right now (None = they can)."""
+        if self.disconnected:
+            return PAUSE_DISCONNECTED
+        if self.offset_warning:
+            return PAUSE_OFFSET
+        if self.reversing:
+            return PAUSE_REVERSING
+        return None
 
     def count(self, kind, level=None):
         """Events of one type (and level); level None = all levels."""
@@ -170,14 +231,17 @@ class EventDetector:
 
     # ------------------------------------------------------------ feeding
     def update(self, t, accel, raw=None, wall=None, reversing=False, yaw_rate=0.0, side=0.0, side_raw=None,
-               stationary=False):
-        """One reading. t: seconds (any monotonic clock), accel: smoothed forward cm/s^2,
+               stationary=False, moving=False, cam_yaw=None):
+        """One reading. t: seconds (sensor clock), accel: smoothed forward cm/s^2,
         raw / side_raw: unsmoothed forward / sideways cm/s^2 for the glitch filter (default = smoothed),
         wall: epoch time of the reading (default now), reversing: car going backwards,
         yaw_rate: smoothed turn rate deg/s (+ = left), side: smoothed sideways cm/s^2,
-        stationary: the car is standing still (is_stationary()).
+        stationary: the car is standing still (is_stationary()), moving: it clearly moves (is_moving()),
+        cam_yaw: turn rate the camera sees, deg/s + = left (camera_turn(); None = off camera).
         Returns the list of Events that just finished (usually empty; an acceleration / braking event
         and a cornering event can finish on the same reading)."""
+        if self.t is not None and (t < self.t or t - self.t > self.th.gap):
+            self._clock_restart()        # millis() restarted / long gap: the old timings are meaningless
         raw = accel if raw is None else raw
         side_raw = side if side_raw is None else side_raw
         if abs(raw) > self.th.glitch or abs(side_raw) > self.th.glitch:
@@ -186,9 +250,9 @@ class EventDetector:
             return []
         if self._glitch_until is not None and t < self._glitch_until:
             return []
-        dt = 0.0 if self.t is None else max(0.0, min(t - self.t, 0.5))
-        self.t, self.accel = t, accel
-        self._update_still(t, stationary, accel, yaw_rate)
+        dt = 0.0 if self.t is None else max(0.0, min(t - self.t, self.th.gap))
+        self.t, self.accel, self.reversing = t, accel, reversing
+        self._update_still(t, stationary, moving, accel, yaw_rate)
         if stationary or self.offset_warning:   # standing still / sensor offset: end what runs, start nothing
             return self._end_all(t)
         if reversing:        # backwards: the forward axis can't tell braking from accelerating
@@ -196,26 +260,37 @@ class EventDetector:
             return []
         wall = time.time() if wall is None else wall
         return [e for e in (self._update_accel(t, accel, wall),
-                            self._update_corner(t, dt, accel, side, yaw_rate, wall)) if e]
+                            self._update_corner(t, dt, accel, side, yaw_rate, wall, cam_yaw)) if e]
 
-    def _update_still(self, t, stationary, accel, yaw_rate):
+    def _clock_restart(self):
+        self._cur = self._corner = self._accel_block = None
+        self._glitch_until = self._still_since = self._offset_since = None
+        self.t = None
+        if self.offset_warning:
+            self._warn_since = None       # restarted below on the new clock
+
+    def _update_still(self, t, stationary, moving, accel, yaw_rate):
         """Standing-still bookkeeping: how long, and whether the sensor shows an offset meanwhile."""
+        th = self.th
+        if self.offset_warning:
+            if self._warn_since is None:
+                self._warn_since = t
+            settled = (stationary and -th.brake_min * th.hyst < accel < th.accel_min * th.hyst
+                       and abs(yaw_rate) < th.turn * th.turn_hyst)
+            if settled or moving or t - self._warn_since >= th.offset_warn_max:
+                self.offset_warning, self._warn_since, self._offset_since = False, None, None
         if not stationary:
-            self._still_since = self._offset_since = None   # (a warning stays until it settles at rest)
+            self._still_since = self._offset_since = None
             return
         if self._still_since is None:
             self._still_since = t
-        th = self.th
-        if self.offset_warning:   # settled = back well inside the start thresholds
-            if (-th.brake_min * th.hyst < accel < th.accel_min * th.hyst
-                    and abs(yaw_rate) < th.turn * th.turn_hyst):
-                self.offset_warning, self._offset_since = False, None
+        if self.offset_warning:
             return
         if accel > th.accel_min or -accel > th.brake_min or abs(yaw_rate) > th.turn:
             if self._offset_since is None:
                 self._offset_since = t
             if t - self._offset_since > th.offset_warn:
-                self.offset_warning = True
+                self.offset_warning, self._warn_since = True, t
         else:
             self._offset_since = None
 
@@ -225,16 +300,14 @@ class EventDetector:
         for c in (self._cur, self._corner):
             if c is not None and self._keep(c, t):
                 done.append(self._finish(c, t))
-        self._cur = self._corner = None
-        self._accel_block, self._corner_block = None, False
+        self._cur = self._corner = self._accel_block = None
         return done
 
     def _keep(self, c, t):
         """Long enough to be an event, and not so long / so much turn that it can only be a sensor offset."""
-        d = t - c["t0"]
-        if d < self.th.min_duration:
+        if t - c["t0"] < self.th.min_duration:
             return False
-        if not self._plausible(c, t):
+        if not (self._plausible(c, t) or c.get("cam_ok")):
             self.discarded += 1
             return False
         return True
@@ -273,12 +346,10 @@ class EventDetector:
                 self._cur = dict(kind=BRAKE, t0=t, wall=wall, peak=-accel, t_peak=t)
         return done
 
-    def _update_corner(self, t, dt, accel, side, yaw_rate, wall):
+    def _update_corner(self, t, dt, accel, side, yaw_rate, wall, cam_yaw):
         a = max(abs(accel), abs(side))   # acceleration during the turn
         done = None
         hard_enough = a > self.th.corner_medium * self.th.hyst
-        if self._corner_block and not (abs(yaw_rate) > self.th.turn * self.th.turn_hyst and hard_enough):
-            self._corner_block = False    # the implausible stretch is over
         c = self._corner
         if c is not None:
             turning = abs(yaw_rate) > self.th.turn * self.th.turn_hyst and yaw_rate * c["sign"] > 0
@@ -286,15 +357,20 @@ class EventDetector:
                 c["angle"] += yaw_rate * dt
                 if a > c["peak"]:
                     c["peak"], c["t_peak"] = a, t
-                if not self._plausible(c, t):  # too long / too much turn: an offset, not driving
-                    self._corner, self._corner_block = None, True
-                    self.discarded += 1
+                if not self._plausible(c, t):  # beyond the limits: only real if the camera sees the turn too
+                    seen_turning = (cam_yaw is not None and cam_yaw * c["sign"] > 0
+                                    and abs(cam_yaw) >= self.th.turn * self.th.turn_hyst)
+                    if seen_turning:
+                        c["cam_ok"] = True
+                    else:                  # off camera / camera disagrees: end it here, a new one may start
+                        self._corner = None
+                        if self._keep(c, t):
+                            done = self._finish(c, t)
             else:
                 self._corner = None
                 if self._keep(c, t):
                     done = self._finish(c, t)
-        if (self._corner is None and not self._corner_block
-                and abs(yaw_rate) > self.th.turn and a >= self.th.corner_medium):
+        if self._corner is None and done is None and abs(yaw_rate) > self.th.turn and a >= self.th.corner_medium:
             self._corner = dict(kind=CORNER, t0=t, wall=wall, peak=a, t_peak=t, angle=yaw_rate * dt,
                                 sign=1 if yaw_rate > 0 else -1)
         return done

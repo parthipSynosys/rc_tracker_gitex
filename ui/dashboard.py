@@ -14,8 +14,8 @@ import numpy as np
 import config as C
 import city_map
 import dubai_map
-from events import CORNER, LEFT, event_label
-from kinematics import ACCELERATING, IMU, LEFT, RIGHT, STRAIGHT
+from events import CORNER, LEFT, PAUSE_DISCONNECTED, log_rows
+from kinematics import ACCELERATING, BRAKING, CRUISING, IMU, LEFT, RIGHT, STRAIGHT
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 AA = cv2.LINE_AA
@@ -256,11 +256,12 @@ def _fmt_time(s):
 def _panel(kin, info, pressed):
     """Telemetry panel at its 1080p size (PW x PH); scaled by render()."""
     p = np.full((PH, PW, 3), PANEL_BG, np.uint8)
-    col = C.STATE_COLORS.get(kin.state, DIM)
+    state = display_state(kin.state, kin.accel)
+    col = C.STATE_COLORS.get(state, DIM)
     cv2.rectangle(p, (0, 0), (PW, 4), col, -1)
 
     cv2.circle(p, (22, 29), 7, col, -1, AA)
-    put(p, kin.state, (36, 35), 0.6, TEXT, 2)
+    put(p, state, (36, 35), 0.6, TEXT, 2)
     seen = kin.pos_px is not None  # camera-only values are unknown while the marker is lost
     if info is not None and seen:
         ok = info["on_track"]
@@ -273,7 +274,7 @@ def _panel(kin, info, pressed):
     (tw, _), _ = cv2.getTextSize(spd, FONT, 1.8, 3)
     put(p, "cm/s", (24 + tw, 96), 0.6, DIM, 1)
     turning = kin.turn in (LEFT, RIGHT)
-    lamps = (("THROTTLE", kin.state == ACCELERATING, (0, 210, 0), (0, 60, 0)),
+    lamps = (("THROTTLE", state == ACCELERATING, (0, 210, 0), (0, 60, 0)),
              (kin.turn if turning else "TURN", turning, C.TURN_COLOR, (0, 50, 70)))
     for i, (lab, on, con, coff) in enumerate(lamps):
         cy = 56 + i * 24
@@ -287,10 +288,11 @@ def _panel(kin, info, pressed):
         src, src_col = "sensor", (90, 210, 90)
     else:
         src, src_col = "no sensor", C.STATE_COLORS["NO SENSOR"]
-    put(p, f"accel {kin.accel:+.1f} cm/s2  ({src})", (16, 120), 0.45, src_col)
+    side, a_txt = live_accel(kin.accel)
+    put(p, f"accel {a_txt} cm/s2  ({src})", (16, 120), 0.45, src_col)
     bx, by, bw, bh = 16, 127, PW - 32, 10
     cv2.rectangle(p, (bx, by), (bx + bw, by + bh), (45, 45, 45), -1)
-    frac = max(-1.0, min(1.0, kin.accel / C.ACCEL_BAR_MAX))
+    frac = max(-1.0, min(1.0, kin.accel / C.ACCEL_BAR_MAX)) if side else 0.0  # deadband: empty bar
     mid = bx + bw // 2
     if frac >= 0:
         cv2.rectangle(p, (mid, by), (mid + int(frac * bw / 2), by + bh), (0, 200, 0), -1)
@@ -349,7 +351,7 @@ def _sensor_section(p, kin, y0):
             ("MOVING", "YES" if imu.moving else "NO"),
             ("TURNING", imu.turn if imu.turn != STRAIGHT else "NO"),
             ("ANGLE (est.)", f"{imu.heading:+.0f} deg"),
-            ("ACCEL", f"{imu.accel:+.0f} cm/s2"),
+            ("ACCEL", f"{live_accel(imu.accel)[1]} cm/s2"),
             ("SPEED (est.)", f"{imu.speed:.1f} cm/s"),
             ("DIST. (est.)", f"{imu.distance / 100:.2f} m"),
         )
@@ -370,9 +372,26 @@ def _type_color(kind):
     return C.EVENT_COLORS[kind if kind in ("ACCEL", "CORNER") else "BRAKE"]
 
 
-def _accel_text(a):
-    """Signed accel -> ("BRAKE 86" red / "ACCEL 72" green). No minus signs on screen."""
-    return (f"ACCEL {abs(a):.0f}", _type_color("ACCEL")) if a >= 0 else (f"BRAKE {abs(a):.0f}", _type_color("BRAKE"))
+def live_accel(a):
+    """Signed live accel -> (side, text): +1 "ACCEL 72", -1 "BRAKE 86" (no minus signs on screen), 0 "0"
+    inside LIVE_DEADBAND_CM_S2 (idle noise: no ACCEL / BRAKE word, no flicker). None -> (0, "--").
+    Display only - event detection uses the real value."""
+    if a is None:
+        return 0, "--"
+    if abs(a) < C.LIVE_DEADBAND_CM_S2:
+        return 0, "0"
+    return (1, f"ACCEL {abs(a):.0f}") if a > 0 else (-1, f"BRAKE {abs(a):.0f}")
+
+
+def display_state(state, accel):
+    """The state to show: never ACCELERATING / BRAKING while the live accel is inside the deadband."""
+    if state in (ACCELERATING, BRAKING) and accel is not None and live_accel(accel)[0] == 0:
+        return CRUISING
+    return state
+
+
+def _side_color(side):
+    return _type_color("ACCEL") if side > 0 else (_type_color("BRAKE") if side < 0 else DIM)
 
 
 def _mix(col, k, base=CARD):
@@ -435,6 +454,13 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
     cor_col = _type_color(CORNER)
     ongoing = events.ongoing if live else None
     corner = events.corner if live else None
+    if live:
+        accel, a_src = events.accel, "sensor"
+    elif kin.source != IMU and seen:
+        accel, a_src = kin.accel, "camera"
+    else:
+        accel, a_src = None, None
+    a_side, a_txt = live_accel(accel)
 
     # ---- row 1: state + level chip | speed (camera) | sensor   (cornering has priority in the state card)
     if corner:
@@ -442,7 +468,7 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
     elif ongoing:
         state = "ACCELERATING" if ongoing.kind == "ACCEL" else "BRAKING"
     else:
-        state = kin.state
+        state = display_state(kin.state, accel)
     state_col = {"ACCELERATING": acc_col, "BRAKING": brk_col, "CORNERING": cor_col}.get(
         state, C.STATE_COLORS.get(state, DIM))
     card(40, 40, 660, 110)
@@ -476,24 +502,20 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
     elif kin.source != IMU:
         T("CAMERA MODE", 1145, 132, 1.3, TEXT, 3)
         T("events need the sensor", 1855, 132, 0.7, DIM, 1, "r")
+    elif events is not None and events.disconnected:   # was connected: the reader keeps retrying
+        T("RECONNECTING", 1145, 132, 1.3, C.STATE_COLORS["NO SENSOR"], 3)
+        T("events paused", 1855, 132, 0.7, DIM, 1, "r")
     else:
         T("NOT CONNECTED", 1145, 132, 1.3, C.STATE_COLORS["NO SENSOR"], 3)
 
-    # ---- row 2 left: live value, level chip, peak / duration, two-sided bar
-    if live:
-        accel, a_src = events.accel, "sensor"
-    elif kin.source != IMU and seen:
-        accel, a_src = kin.accel, "camera"
-    else:
-        accel, a_src = None, None
+    # ---- row 2 left: live value (deadband: "0"), level chip, peak / duration, two-sided bar
     card(40, 170, 660, 390)
     T("ACCELERATION / BRAKING" + (f"  ({a_src})" if a_src else ""), 70, 215, 0.7, DIM)
     if accel is None:
         T("--", 70, 330, 2.8, DIM, 6)
     else:
-        txt, col = _accel_text(accel)
-        T(txt, 70, 330, 2.4, col, 6)
-        T("cm/s2", 85 + tw(txt, 2.4, 6), 330, 0.8, DIM)
+        T(a_txt, 70, 330, 2.4, _side_color(a_side), 6)
+        T("cm/s2", 85 + tw(a_txt, 2.4, 6), 330, 0.8, DIM)
     if ongoing:
         w = chip(ongoing.level, 70, 392, lvl_col[ongoing.level], 0.65)
         T(f"peak this event {ongoing.peak:.0f}   /   {ongoing.elapsed:.1f} s so far", 90 + w, 392, 0.65, TEXT)
@@ -512,9 +534,9 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
             x = mid + side * min(v, bm) / bm * half
             cv2.line(img, (X(x), Y(by1)), (X(x), Y(by1 + 8)), DIM, max(1, int(u)))
             T(f"{v:g}", x, by1 + 30, 0.5, DIM, 1, "c")
-    if accel:
+    if a_side:   # (empty inside the deadband)
         end = mid + max(-1.0, min(1.0, accel / bm)) * half
-        rect(min(mid, end), by0 + 7, max(mid, end), by1 - 7, _accel_text(accel)[1])
+        rect(min(mid, end), by0 + 7, max(mid, end), by1 - 7, _side_color(a_side))
     cv2.line(img, (X(mid), Y(by0 - 10)), (X(mid), Y(by1 + 10)), TEXT, max(1, int(2 * u)))
     T("BRAKE", bx0, by0 - 14, 0.65, brk_col, 2)
     T("0", mid, by0 - 16, 0.65, DIM, 1, "c")
@@ -591,7 +613,11 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
     lx0, lx1 = 40, 1340
     card(lx0, 580, lx1 - lx0, 460)
     T("EVENT LOG  -  acceleration, braking, cornering", 70, 625, 0.7, DIM)
-    T("newest first", lx1 - 25, 625, 0.55, DIM, 1, "r")
+    reason = events.pause_reason if events is not None else None
+    if reason:   # why no new rows come
+        T(f"paused - {reason}", lx1 - 25, 625, 0.62, C.STATE_COLORS["NO SENSOR"], 2, "r")
+    else:
+        T("newest first", lx1 - 25, 625, 0.55, DIM, 1, "r")
     cx_time, cx_event, cx_level, cx_peak, cx_dur = 70, 300, 740, 960, 1130
     cols = ((cx_time, "TIME"), (cx_event, "EVENT"), (cx_level, "LEVEL"), (cx_peak, "PEAK  (cm/s2)"),
             (cx_dur, "DURATION"))
@@ -600,22 +626,31 @@ def _render_data_wide(kin, info, pressed, W, H, events=None):
     hline(lx0 + 20, lx1 - 20, 684)
     row0, step, bottom = 724, 40, 1028
     rows = int((bottom - row0) / step) + 1  # as many as fit
-    log = list(events.events)[:rows] if events is not None else []
+    log = log_rows(events, rows) if live or events is not None and events.events else []
     if not log:
         T("no events yet" if live else "no sensor data - events need the MPU-6050", 70, row0 + 8, 0.75, DIM)
-    for i, e in enumerate(log):
+    newest = next((i for i, r in enumerate(log) if not r.ongoing), None)
+    for i, r in enumerate(log):
         y = row0 + i * step
-        if i == 0:  # newest: highlighted
+        k = 0.55 if r.ongoing else 1.0      # in progress: dimmed
+        type_col = _mix(_type_color(r.kind), k)
+        if r.ongoing:
+            rect(lx0 + 10, y - 28, lx1 - 10, y + 12, (44, 42, 40))
+            rect(lx0 + 10, y - 28, lx0 + 16, y + 12, type_col)
+        elif i == newest:  # newest finished: highlighted
             rect(lx0 + 10, y - 28, lx1 - 10, y + 12, (56, 54, 52))
-            rect(lx0 + 10, y - 28, lx0 + 16, y + 12, _type_color(e.kind))
+            rect(lx0 + 10, y - 28, lx0 + 16, y + 12, type_col)
         elif i % 2:
             rect(lx0 + 10, y - 28, lx1 - 10, y + 12, (38, 36, 34))
-        bold = 2 if i == 0 else 1
-        T(e.start, cx_time, y, 0.7, TEXT, bold)
-        T(event_label(e), cx_event, y, 0.7, _type_color(e.kind), 2)
-        chip(e.level, cx_level, y, lvl_col[e.level], 0.55, w=tw("MEDIUM", 0.55, 2) + 24)
-        T(f"{e.peak:.0f}", cx_peak, y, 0.7, TEXT, 2)
-        T(f"{e.duration:.1f} s", cx_dur, y, 0.7, TEXT, bold)
+        bold = 2 if i == newest else 1
+        txt_col = _mix(TEXT, k)
+        T(r.start, cx_time, y, 0.7, txt_col, bold)
+        T(r.label, cx_event, y, 0.7, type_col, 2)
+        if r.ongoing:
+            T("in progress", cx_event + tw(r.label, 0.7, 2) + 15, y, 0.55, DIM)
+        chip(r.level, cx_level, y, _mix(lvl_col[r.level], k), 0.55, w=tw("MEDIUM", 0.55, 2) + 24)
+        T(f"{r.peak:.0f}", cx_peak, y, 0.7, txt_col, 2)
+        T(f"{r.duration:.1f} s" + ("..." if r.ongoing else ""), cx_dur, y, 0.7, txt_col, bold)
 
     # ---- row 3 right: thresholds (from config) + reset
     tx0, tx1 = 1360, 1880
