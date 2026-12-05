@@ -1,7 +1,7 @@
 """All tunable settings for the ArUco tracker. Edit values here, not in the code."""
 
 # ---------------------------------------------------------------- camera
-CAMERA_INDEX = 0            # which camera to open (on this PC index 0 doesn't open; 1 works)
+CAMERA_INDEX = 0          # which camera to open (on this PC index 0 doesn't open; 1 works)
 FRAME_WIDTH = 1280          # requested capture width in px
 FRAME_HEIGHT = 720          # requested capture height in px
 CAMERA_FOURCC = "MJPG"      # MJPG gives full frame rate at 720p on the C930e ("" = driver default)
@@ -124,12 +124,17 @@ FULLSCREEN = False          # False = separate windows (see SEPARATE_DATA_WINDOW
 SEPARATE_DATA_WINDOW = True # windows mode: Map window (map only) + Data window (telemetry panel) + Camera window;
                             # False = the old Camera + Dashboard (map with panel) windows
 START_VIEW = "dashboard"       # first full-screen view: "camera", "dashboard" or "map"
+COMBINED_VIEW = True        # one screen with map + dashboard together (ui/combined.py): windows mode shows it plus the
+                            # Camera window, full-screen "dashboard" view shows it; False = the windows / views above
+UI_TITLE = "DRIVER BEHAVIOUR TEST"                          # combined screen: header title
+UI_SUBTITLE = "Live vehicle telematics . Dubai city circuit"  # " . " is drawn as a middle dot
+ROUTE_NAME = "Sheikh Zayed Rd -> Downtown -> Trade Centre"   # map chip; " -> " is drawn as an arrow
 
 # ---------------------------------------------------------------- map (dashboard background)
 # "city" = animated, generated Dubai-style city built around the route (not a real map);
 # "satellite" / "streets" / "dark" = real Downtown Dubai tiles (downloaded once, needs internet)
 MAP_STYLE = "city"
-MAP_THEME = "day"           # city look: "night", "day", "neon", "blueprint" or "minimal"
+MAP_THEME = "board"         # city look: "board" (model board, docs/board_render.png), "night", "day", "neon", "blueprint" or "minimal"
 MAP_SEED = 7                # change to generate a different city layout
 MAP_CENTER = (25.1972, 55.2744)  # real-map modes only: (lat, lon) map centre - Downtown Dubai / Burj Khalifa
 MAP_ZOOM = 16               # tile zoom: 15 = wider area, 17 = closer streets

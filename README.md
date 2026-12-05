@@ -13,6 +13,9 @@ motion state, route following, live dashboard, CSV log.
 3. `python monitor.py` -> full-screen animated city dashboard: the marker is drawn as a car driving
    through a generated Dubai-style city, with a small telemetry panel bottom-right.
    Logs to `logs/camera/run_<datetime>.csv`.
+   With `COMBINED_VIEW = True` (default) it opens the Camera window and one "Driver Behaviour Test" window: board map + timer,
+   speedometer, odometer, HARD event counts, score, event log and START / STOP (click, `g` or space) -
+   see `ui/combined.py`; `python ui/combined.py` writes `combined_preview.png` from fake data.
 
 ## City map
 - The city is generated (not a real map) around your route: `track.json` becomes a highway,
@@ -20,7 +23,7 @@ motion state, route following, live dashboard, CSV log.
   Animated: water shimmer, twinkling windows, ambient traffic, tower beacon.
 - The whole camera view is mapped onto the screen, so driving across the camera view drives the
   car across the city.
-- `config.py`: `MAP_THEME` = `day` (default), `night`, `neon`, `blueprint` or `minimal`
+- `config.py`: `MAP_THEME` = `board` (default: model board like `docs/board_render.png`, see `maps/board_map.py`), `day`, `night`, `neon`, `blueprint` or `minimal`
   (`python preview_themes.py` renders all of them into `theme_previews/`); `MAP_SEED` gives a different city layout; `MAP_STYLE = "satellite"` / `"streets"` /
   `"dark"` switches to a real Downtown Dubai map instead (downloaded once into `map_cache/`).
 

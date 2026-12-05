@@ -11,6 +11,7 @@ import math
 import cv2
 import numpy as np
 
+import board_map
 import config as C
 
 AA = cv2.LINE_AA
@@ -57,6 +58,9 @@ THEMES = {
         shadow=None, windows=None,
         burj=[(180, 180, 190), (200, 200, 210), (220, 220, 230), (240, 240, 248)], lake=(250, 212, 160),
         plaza=(196, 234, 204), label=(90, 90, 100), glow=0.0, traffic=False),
+    "board": dict(  # model board like docs/board_render.png: loop road, park inside, paving outside (board_map.py)
+        board=True, ground=board_map.GROUND, asphalt=board_map.ASPHALT, edge=board_map.EDGE_LINE, lane=None,
+        sea=board_map.WATER, sea_light=board_map.WATER_LIGHT, trail=(30, 120, 255), glow=0.0, traffic=False),
 }
 
 _cache = {}
@@ -173,6 +177,8 @@ def build(size, route=None, closed=False, ui=1.0, seed=None):
     T = theme()
     W, H = size
     rng = np.random.default_rng(C.MAP_SEED if seed is None else seed)
+    if T.get("board"):
+        return _board(size, route, closed, ui, rng, T)
     img = np.full((H, W, 3), T["ground"], np.uint8)
     noise = cv2.resize(rng.integers(0, 10, (H // 6 + 1, W // 6 + 1)).astype(np.uint8), (W, H))
     if T["noise"]:
@@ -319,6 +325,22 @@ def build(size, route=None, closed=False, ui=1.0, seed=None):
     city.water = water
     city.base = img
     city.road_w = road_w
+    return city
+
+
+def _board(size, route, closed, ui, rng, T):
+    """Board look (board_map.py) with the same City fields animate() uses: no lit windows, no background
+    traffic (only the live car is drawn), pond shimmer, beacon on the Burj Khalifa."""
+    b = board_map.build(size, route, closed, ui, rng)
+    city = City()
+    city.base, city.water, city.beacon, city.road_w = b["base"], b["water"], b["beacon"], b["road_w"]
+    city.landmarks = b["landmarks"]  # screen px of the drawn Museum of the Future / Burj Khalifa
+    inner = cv2.erode(b["water"], np.ones((int(17 * ui) | 1, int(17 * ui) | 1), np.uint8))  # shimmer stays in the water
+    ys, xs = np.nonzero(inner)
+    idx = rng.choice(len(xs), size=min(80, len(xs)), replace=False) if len(xs) else []
+    city.waves = [(int(xs[i]), int(ys[i]), rng.uniform(0, 2 * math.pi)) for i in idx]
+    city.lights, city.traffic = [], []
+    city.theme = T
     return city
 
 

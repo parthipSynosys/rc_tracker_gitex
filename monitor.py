@@ -1,11 +1,12 @@
 """Main loop: python monitor.py
 
-Keys: g = START GAME / END GAME (data view game timer, GAME_TIME_S; the game also ends when the car reaches
+Keys: g / space = START GAME / END GAME (data view game timer, GAME_TIME_S; the game also ends when the car reaches
 FINISH, see fusion/finish.py) | r = reset stats
 | d = save this game's events + score as CSV (EVENT_EXPORT_DIR, default Downloads)
 | f = full screen <-> windows | v = switch view in full screen (camera -> dashboard -> map -> data)
 | m = map view in full screen | q / Esc = quit.
-Windows mode (config SEPARATE_DATA_WINDOW): Map, Data and Camera each get their own window.
+Windows mode: config COMBINED_VIEW = one window with map + dashboard (ui/combined.py; also the full-screen
+"dashboard" view) and the Camera window beside it; else (SEPARATE_DATA_WINDOW) Map, Data and Camera each get their own window.
 The RESET STATS button on the dashboard, and START / END GAME and DOWNLOAD CSV on the data view, can also be clicked.
 
 Motion sensor (ESP32 + MPU-6050, see README): position and speed come from the camera;
@@ -26,6 +27,7 @@ for _sub in ("", "aruco", "fusion", "maps", "ui", "sensor"):
 import cv2
 import numpy as np
 
+import combined
 import config as C
 import dashboard
 import score
@@ -44,6 +46,7 @@ IMU_CSV_HEADER = ["time_s", "device_time_s", "ax_ms2", "ay_ms2", "az_ms2", "gx_d
                   "forward_cms2_smoothed", "yaw_dps_smoothed", "motion", "turn",
                   "moving", "turn_angle_deg", "speed_est_cms", "distance_est_cm"]
 CAM_WIN, DASH_WIN, MAP_WIN, FULL_WIN, DATA_WIN = "Camera", "Dashboard", "Map", "Tracker", "Data"
+COMBO_WIN = "Driver Behaviour Test"   # COMBINED_VIEW: map + dashboard in one window
 VIEWS = ("camera", "dashboard", "map", "data")
 
 
@@ -208,6 +211,17 @@ class Monitor:
                 sh = ctypes.windll.user32.GetSystemMetrics(1)
             except Exception:
                 sw, sh = 1920, 1080
+            if C.COMBINED_VIEW:   # map + dashboard window (16:9) on the left, Camera window on the right
+                w = min(sw * 7 // 10, (sh - 80) * 16 // 9)
+                cv2.namedWindow(COMBO_WIN, cv2.WINDOW_NORMAL)
+                cv2.resizeWindow(COMBO_WIN, w, w * 9 // 16)
+                cv2.moveWindow(COMBO_WIN, 0, 0)
+                cv2.setMouseCallback(COMBO_WIN, self._on_mouse)
+                cw = max(320, sw - w)
+                cv2.namedWindow(CAM_WIN, cv2.WINDOW_NORMAL)
+                cv2.resizeWindow(CAM_WIN, cw, cw * 9 // 16)
+                cv2.moveWindow(CAM_WIN, min(w, sw - cw), 0)
+                return
             if C.SEPARATE_DATA_WINDOW:
                 # Map: left 2/3 of the screen. Right column: Data on top, Camera below.
                 mw, top = sw * 2 // 3, sh - 80
@@ -273,13 +287,15 @@ class Monitor:
         popup = self._popup[0] if self._popup and now < self._popup[1] else None   # FINISH! card on the map
         dash = lambda win: dashboard.render(self.kin, self.track, info, self.trail, self.frame_size, pressed,
                                             self._win_size(win), popup)
+        both = lambda win: combined.render_combined(self.kin, self.track, info, self.trail, self.frame_size,
+                                                    self._win_size(win), self.events, self.game, now, popup, dl, toast)
         if self.fullscreen:
             if self.view == "camera":
                 cv2.putText(frame, "v: next view   f: windows   r: reset   q: quit", (10, frame.shape[0] - 12),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
                 out = self._fit(FULL_WIN, frame)[0]
             elif self.view == "dashboard":
-                out = dash(FULL_WIN)
+                out = both(FULL_WIN) if C.COMBINED_VIEW else dash(FULL_WIN)
                 self._disp = (1.0, 0, 0)
             elif self.view == "data":
                 out = dashboard.render_data(self.kin, info, pressed, self._win_size(FULL_WIN), self.events, dl, toast,
@@ -289,6 +305,10 @@ class Monitor:
                 out = dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
                                            self._win_size(FULL_WIN), popup)
             cv2.imshow(FULL_WIN, out)
+        elif C.COMBINED_VIEW:
+            cv2.imshow(CAM_WIN, self._fit(CAM_WIN, frame)[0])
+            cv2.imshow(COMBO_WIN, both(COMBO_WIN))
+            self._disp = (1.0, 0, 0)
         elif C.SEPARATE_DATA_WINDOW:
             cv2.imshow(CAM_WIN, self._fit(CAM_WIN, frame)[0])
             cv2.imshow(MAP_WIN, dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
@@ -404,6 +424,8 @@ class Monitor:
         """True when the user closed a window with its X button."""
         if self.fullscreen:
             names = (FULL_WIN,)
+        elif C.COMBINED_VIEW:
+            names = (COMBO_WIN, CAM_WIN)
         elif C.SEPARATE_DATA_WINDOW:
             names = (CAM_WIN, MAP_WIN, DATA_WIN)
         else:
@@ -502,7 +524,7 @@ class Monitor:
                     self.reset()
                 elif k == ord("d"):
                     self.export_events()
-                elif k == ord("g"):
+                elif k in (ord("g"), ord(" ")):   # START / STOP
                     self.toggle_game()
                 elif k == ord("f"):
                     self.fullscreen = not self.fullscreen
@@ -513,7 +535,7 @@ class Monitor:
                 elif k == ord("m"):
                     if self.fullscreen:
                         self.view = "map"
-                    elif not C.SEPARATE_DATA_WINDOW:  # separate mode: the Map window is always open
+                    elif not (C.SEPARATE_DATA_WINDOW or C.COMBINED_VIEW):  # these modes always show the map
                         self.show_map = not self.show_map
                         if not self.show_map:
                             cv2.destroyWindow(MAP_WIN)
