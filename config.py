@@ -67,11 +67,11 @@ IMU_YAW_SIGN = 1            # set -1 if LEFT and RIGHT come out swapped
 # Acceleration = speed going up (+), braking = speed going down (-). Values in cm/s^2 of smoothed forward accel.
 # No events while REVERSING. Run `python tools/learn_thresholds.py` on logs/imu files for suggested values.
 ACCEL_NORMAL_MIN = 20.0     # speeding up harder than this starts an acceleration event
-ACCEL_MEDIUM_MIN = 50.0     # event peak from here = MEDIUM acceleration
-ACCEL_HARD_MIN = 100.0      # event peak from here = HARD acceleration
-BRAKE_NORMAL_MIN = 40.0     # braking harder than this starts a braking event (ends inside EVENT_HYST x this)
-BRAKE_MEDIUM_MIN = 100.0    # event peak from here = MEDIUM braking
-BRAKE_HARD_MIN = 150.0      # event peak from here = HARD braking (keep <= BRAKE_PEAK_MAX)
+ACCEL_MEDIUM_MIN = 20.0     # = NORMAL / HARD: no MEDIUM level (the UI shows HARD only)
+ACCEL_HARD_MIN = 20.0       # = NORMAL: every acceleration event is HARD (HARSH ACCELERATION)
+BRAKE_NORMAL_MIN = 20.0     # braking harder than this starts a braking event (ends inside EVENT_HYST x this)
+BRAKE_MEDIUM_MIN = 20.0     # = NORMAL / HARD: no MEDIUM level
+BRAKE_HARD_MIN = 20.0       # = NORMAL: every braking event is HARD (EXTREME BRAKING); keep <= BRAKE_PEAK_MAX
 BRAKE_PEAK_MAX = 200.0      # braking peaks are capped here (table, CSV, export); an event at the cap is HARD
 EVENT_HYST = 0.5            # an event ends when the accel falls inside this fraction of its start threshold
 EVENT_MIN_DURATION_S = 0.3  # shorter events are bumps, not braking / accelerating
@@ -79,8 +79,8 @@ EVENT_GLITCH_CM_S2 = 300.0  # raw readings bigger than this are spikes and are i
 EVENT_GLITCH_HOLD_S = 0.3   # also ignore this long after a spike (its smoothed tail)
 # Cornering = turning faster than TURN_THRESHOLD_DPS while max(|forward|, |sideways|) accel reaches CORNER_MEDIUM_MIN.
 # Sideways = the horizontal axis that is neither IMU_FORWARD_AXIS nor IMU_YAW_AXIS. No NORMAL level.
-CORNER_MEDIUM_MIN = ACCEL_MEDIUM_MIN  # accel during a turn from here = MEDIUM cornering (also starts the event)
-CORNER_HARD_MIN = 100.0     # accel during a turn from here = HARD cornering
+CORNER_MEDIUM_MIN = 20.0    # accel during a turn from here starts a cornering event
+CORNER_HARD_MIN = 20.0      # = CORNER_MEDIUM_MIN: every cornering event is HARD (HARSH CORNERING)
 EVENT_MAX_DURATION_S = 5.0  # longer acceleration / braking events are not real (sensor offset): discarded
 CORNER_MAX_DURATION_S = 5.0 # longer cornering events are discarded
 CORNER_MAX_DEG = 360.0      # corners that turned more than this are discarded
@@ -228,6 +228,8 @@ SCORE_DEDUCT = {            # points lost per event, by type and level (a catego
 GAME_START_PX = None        # (x, y) camera px when track.json has no "start"; None = first track point
 GAME_FINISH_PX = None       # (x, y) camera px when track.json has no "finish"; None = last track point (loop: the first)
 GAME_FINISH_RADIUS_CM = 8.0 # FINISH (and the START zone) = within this distance of the point
+GAME_FINISH_TRIGGER_CM = 15.0  # FINISH counts within this distance of the finish point
+                               # (detection only; the drawn circle still uses GAME_FINISH_RADIUS_CM)
 GAME_MIN_DISTANCE_CM = 100.0  # FINISH counts only after leaving START and driving this far ...
 GAME_MIN_PROGRESS_PCT = 50.0  # ... or (closed track) covering this much of the track
 GAME_AUTO_START = False     # True: START GAME arms the game; the timer starts when the car leaves the START zone

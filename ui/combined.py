@@ -10,6 +10,7 @@ DOWNLOAD_BTN (window px) so monitor.py's clicks work unchanged. RESET is key r o
 """
 import math
 import time
+from collections import deque
 from functools import lru_cache
 
 import cv2
@@ -44,12 +45,15 @@ BLUE, BLUE_DEEP, CYAN = (246, 130, 59), (216, 78, 29), (248, 189, 56)
 GREEN, RED, AMBER = (94, 197, 34), (68, 68, 239), (11, 158, 245)
 GAUGE_RED, DIGIT_HOT = (70, 50, 190), (35, 166, 245)
 KIND_COL = {ACCEL: BLUE, BRAKE: RED, CORNER: AMBER}
-CARDS = ((BRAKE, ("EXTREME BRAKING",), C.BRAKE_PEAK_MAX), (CORNER, ("HARSH CORNERING",), 2 * C.CORNER_HARD_MIN),
-         (ACCEL, ("HARSH", "ACCELERATION"), 2 * C.ACCEL_HARD_MIN))
+# (kind, title, bar full scale cm/s^2): one scale for all three, not tied to *_HARD_MIN (30 would fill every bar)
+CARDS = ((BRAKE, ("EXTREME BRAKING",), C.BRAKE_PEAK_MAX), (CORNER, ("HARSH CORNERING",), C.BRAKE_PEAK_MAX),
+         (ACCEL, ("HARSH", "ACCELERATION"), C.BRAKE_PEAK_MAX))
 G_CM_S2 = 981.0               # 1 g in cm/s^2 (display only)
 
 _heading = -math.pi / 2       # car arrow points up until the car has moved
-_marks = {}                   # (kind, start) -> camera px where that event began (dots on the map)
+_marks = {}                   # (kind, start wall) -> camera px where that event began (dots on the map)
+_marks_of = None              # the events.events deque the dots belong to (a new one = reset / START GAME)
+_path = deque(maxlen=3000)    # (wall s, camera px) of recent frames: where the car was when an event began
 
 
 # ------------------------------------------------------------------ small drawing helpers
@@ -131,6 +135,36 @@ def _split(points, pct, closed):
     return seq, []
 
 
+# ------------------------------------------------------------------ event dots
+def _pos_at(wall):
+    """Camera px of the car at epoch time `wall` (nearest recorded frame; None = no position yet)."""
+    if not _path:
+        return None
+    if wall is None:
+        return _path[-1][1]
+    return min(_path, key=lambda tp: abs(tp[0] - wall))[1]
+
+
+def update_marks(events, here, wall=None):
+    """Remember where each finished, kept event began. Dots stay for the whole game; they are cleared only when
+    events.events is replaced (RESET / START GAME). Live events get no dot (they may still be discarded).
+    here: car position now (camera px or None), wall: epoch s now (default time.time())."""
+    global _marks_of
+    wall = time.time() if wall is None else wall
+    if here is not None:
+        _path.append((wall, tuple(here)))
+    if events.events is not _marks_of:
+        _marks.clear()
+        _marks_of = events.events
+    for e in events.events:
+        k = (e.kind, e.wall if e.wall is not None else e.start)
+        if k not in _marks:
+            p = _pos_at(e.wall)
+            if p is not None:
+                _marks[k] = p
+    return _marks
+
+
 # ------------------------------------------------------------------ the map card
 def _map_card(kin, track, info, trail, frame_size, size, events, game, now, popup, u):
     """The board map at `size` (px) with route progress, event dots, start line and the car."""
@@ -167,13 +201,6 @@ def _map_card(kin, track, info, trail, frame_size, size, events, game, now, popu
             if len(part) >= 2:
                 cv2.polylines(img, [P(part)], False, col, band, AA, 4)
 
-    # driven path (thin) - where the car really went
-    tr = [D._ipt(to_screen(p)) for p in trail]
-    if len(tr) >= 2:
-        layer = img.copy()
-        cv2.polylines(layer, [np.array(tr, np.int32).reshape(-1, 1, 2)], False, (255, 255, 255), max(1, int(2 * u)), AA)
-        img = cv2.addWeighted(layer, 0.45, img, 0.55, 0)
-
     # START line across the road (FINISH chequered, if it is somewhere else)
     start, finish, _ = game_points(track)
     for pt, kind in ((start, "START"), (finish, "FINISH")):
@@ -199,20 +226,9 @@ def _map_card(kin, track, info, trail, frame_size, size, events, game, now, popu
                 q0, q1 = p0 + (p1 - p0) * j / k, p0 + (p1 - p0) * (j + 1) / k
                 cv2.line(img, D._ipt(q0), D._ipt(q1), (255, 255, 255) if j % 2 else (30, 30, 30), th)
 
-    # event dots: where each event of this game began
+    # event dots: where each finished event of this game began
     if events is not None:
-        here = kin.pos_px if kin.pos_px is not None else kin.last_px
-        live = []
-        for e in [events.ongoing, events.corner]:
-            if e is not None:
-                live.append(((e.kind if hasattr(e, "kind") else CORNER), e.start))
-        keys = [(e.kind, e.start) for e in events.events] + live
-        for k in keys:
-            if k not in _marks and here is not None:
-                _marks[k] = tuple(here)
-        for k in list(_marks):
-            if k not in keys:
-                del _marks[k]
+        update_marks(events, kin.pos_px if kin.pos_px is not None else kin.last_px)
         for (kind, _), p in _marks.items():
             c = D._ipt(to_screen(p))
             r = max(4, int(9 * u))
@@ -681,8 +697,7 @@ def write_preview(path="combined_preview.png"):
             kin.update(ti, x, y, 80.0)
             trail.append((x, y))
             info = track.project((x, y), kin.scale)
-            render_combined(kin, track, info, trail, tuple(track.frame_size or (1280, 720)), (480, 270), ev, game,
-                            1000.0 + ti) if j % 25 == 0 else None   # records where the events began
+            update_marks(ev, (x, y), wall0 + ti)   # records where the events began (same clock as the events)
             ti += 0.02
             j += 1
     kin.imu, kin.sensor_ok, kin.source = imu, True, IMU

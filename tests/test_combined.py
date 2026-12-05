@@ -11,6 +11,7 @@ for _sub in ("", "aruco", "fusion", "maps", "ui", "sensor"):
     sys.path.insert(0, os.path.join(_ROOT, _sub))
 
 import combined
+import config as C
 import dashboard
 import monitor
 from events import EventDetector
@@ -82,6 +83,82 @@ def test_remaining_format():
     assert combined._fmt_remaining(60.0) == ("01:00", ".000")
     driven, rest = combined._split([(0, 0), (10, 0), (10, 10)], 25.0, False)
     assert driven[-1] == (5.0, 0.0) and rest[0] == (5.0, 0.0)
+
+
+# ------------------------------------------------------------------ event dots on the map
+def _drive(det, t, secs, accel, hz=50):
+    """Feed the detector and the dot tracker on one clock (wall = 1000 + t); the car moves 100 px/s along x."""
+    for _ in range(int(round(secs * hz))):
+        det.update(t, accel, wall=1000.0 + t)
+        combined.update_marks(det, (100.0 + 100.0 * t, 300.0), 1000.0 + t)
+        t += 1.0 / hz
+    return t
+
+
+def test_event_dot_stays_at_its_start_until_new_game():
+    det = EventDetector()
+    det.start_game()
+    t = _drive(det, 0.0, 1.0, 0.0)
+    t = _drive(det, t, 0.4, 60.0)                       # in progress: no dot yet (it may still be discarded)
+    assert det.ongoing is not None and combined._marks == {}
+    t = _drive(det, t, 0.4, 60.0)
+    t = _drive(det, t, 0.5, 0.0)                        # finished + kept: dot where it began (t = 1.0 s)
+    assert len(det.events) == 1 and det.events[0].level == "HARD"
+    (key, p), = combined._marks.items()
+    assert key[0] == "ACCEL" and abs(p[0] - 200.0) <= 2.0, p
+    t = _drive(det, t, 20.0, 0.0)                       # much later, and after a second event: still there
+    t = _drive(det, _drive(det, t, 0.8, -80.0), 0.5, 0.0)
+    assert len(combined._marks) == 2 and combined._marks[key] == p
+    det.end_game()
+    _drive(det, t, 1.0, 0.0)                            # FINISHED: the dots stay
+    assert len(combined._marks) == 2
+    det.start_game()                                    # START GAME clears them
+    _drive(det, t + 2, 0.1, 0.0)
+    assert combined._marks == {}
+    t = _drive(det, _drive(det, t + 3, 0.8, 70.0), 0.5, 0.0)
+    assert len(combined._marks) == 1
+    det.reset()                                         # RESET clears them too
+    _drive(det, t, 0.1, 0.0)
+    assert combined._marks == {}
+
+
+def test_discarded_live_event_leaves_no_dot():
+    det = EventDetector()
+    det.start_game()
+    t = _drive(det, 0.0, 0.5, 0.0)
+    t = _drive(det, t, 0.2, 80.0)                       # too short
+    t = _drive(det, t, 0.5, 0.0)
+    t = _drive(det, t, 6.0, 80.0)                       # too long (> EVENT_MAX_DURATION_S): an offset
+    t = _drive(det, t, 0.5, 0.0)
+    assert not det.events and combined._marks == {} and det.discarded == 1
+
+
+def test_hard_only_counts_score_and_csv():
+    import csv
+    import score as S
+    from events import export_csv
+    det, g = EventDetector(), GameTimer(30.0)
+    g.start(0.0)
+    g.sensor = True
+    det.start_game()
+    t = _drive(det, 0.0, 0.5, 0.0)
+    for a in (35.0, -45.0):                             # just over 30: HARD, not NORMAL
+        t = _drive(det, _drive(det, t, 0.6, a), 0.5, 0.0)
+    assert det.count("ACCEL", "HARD") == 1 and det.count("BRAKE", "HARD") == 1
+    assert det.count("ACCEL") == 1 and det.count("BRAKE") == 1
+    g.end(20.0)
+    sc = S.for_game(g, det, 20.0)
+    kept = {c.key: c.kept for c in sc.categories}
+    for cat in ("braking", "acceleration"):             # one HARD deduction each
+        assert kept[cat] == max(0, C.SCORE_POINTS[cat] - C.SCORE_DEDUCT[cat]["HARD"]), kept
+    with tempfile.TemporaryDirectory() as d:
+        _, path = export_csv(det, d, score=sc, game=1)
+        rows = list(csv.reader(open(path, encoding="utf-8")))
+    levels = {r[3] for r in rows[1:] if len(r) > 3 and r[2] in ("Acceleration", "Braking")}
+    assert levels == {"HARD"}, rows[:4]
+    img = combined.render_combined(_kin(600, 150), SQUARE, None, [], (1280, 720), (1600, 900), det, g, 20.0)
+    assert img.shape == (900, 1600, 3)
+    assert dashboard.render_data(_kin(600, 150), None, False, (1920, 1080), det, game=g, now=20.0).shape == (1080, 1920, 3)
 
 
 if __name__ == "__main__":

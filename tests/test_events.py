@@ -11,7 +11,7 @@ for _sub in ("", "aruco", "fusion", "maps", "ui", "sensor"):
 
 import config as C
 from events import (ACCEL, BRAKE, CORNER, HARD, LEFT, MEDIUM, NORMAL, RIGHT, Event, EventDetector, Thresholds,
-                    event_label, export_csv, is_stationary, log_rows, thresholds_from_config)
+                    event_label, export_csv, is_stationary, level_of, log_rows, thresholds_from_config)
 from imu_reader import ImuReader, Sample
 from imu_state import ImuState
 from kinematics import STOPPED, Kinematics
@@ -454,11 +454,21 @@ def test_acceleration_thresholds_unchanged_not_capped():
         assert [(e.kind, e.level, e.peak) for e in ev] == [(ACCEL, level, value)], (value, ev)
 
 
-def test_config_braking_values():
-    assert (C.BRAKE_NORMAL_MIN, C.BRAKE_MEDIUM_MIN, C.BRAKE_HARD_MIN, C.BRAKE_PEAK_MAX) == (40, 100, 150, 200)
-    assert (C.ACCEL_NORMAL_MIN, C.ACCEL_MEDIUM_MIN, C.ACCEL_HARD_MIN) == (20, 50, 100)
+def test_config_values_all_30_every_event_hard():
+    assert (C.BRAKE_NORMAL_MIN, C.BRAKE_MEDIUM_MIN, C.BRAKE_HARD_MIN, C.BRAKE_PEAK_MAX) == (30, 30, 30, 200)
+    assert (C.ACCEL_NORMAL_MIN, C.ACCEL_MEDIUM_MIN, C.ACCEL_HARD_MIN) == (30, 30, 30)
+    assert (C.CORNER_MEDIUM_MIN, C.CORNER_HARD_MIN) == (30, 30) and C.BRAKE_HARD_MIN <= C.BRAKE_PEAK_MAX
     th = thresholds_from_config()
-    assert th.brake_min * th.hyst == 20 and th.brake_peak_max == 200
+    assert th.brake_min * th.hyst == 15 and th.brake_peak_max == 200
+    for kind in (ACCEL, BRAKE, CORNER):
+        assert [level_of(kind, p, th) for p in (30, 31, 99, 200, 500)] == [HARD] * 5
+    det = EventDetector()                  # config thresholds: real events at 35 / 60 / 250 -> all HARD
+    out = []
+    for i, value in enumerate((35, -60, 250, -250)):
+        out += push(det, value, t0=i * 2.0)
+    assert [(e.kind, e.level) for e in out] == [(ACCEL, HARD), (BRAKE, HARD), (ACCEL, HARD), (BRAKE, HARD)]
+    assert out[3].peak == 200 and det.count(ACCEL, HARD) == 2 and det.count(BRAKE, HARD) == 2
+    assert det.count(ACCEL) == 2 and det.count(BRAKE) == 2   # nothing NORMAL / MEDIUM
 
 
 if __name__ == "__main__":

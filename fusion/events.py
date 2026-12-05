@@ -61,7 +61,8 @@ PAUSE_OFFSET, PAUSE_DISCONNECTED, PAUSE_REVERSING = ("sensor offset (re-zeroing)
 # start: wall-clock "HH:MM:SS.s" | kind: ACCEL / BRAKE / CORNER | peak: cm/s^2, always positive | duration: s
 # direction: LEFT / RIGHT, angle: degrees turned (positive) - both None for ACCEL / BRAKE
 # t_start / t_peak / t_end: sample clock (s)
-Event = namedtuple("Event", "start kind level peak duration direction angle t_start t_peak t_end")
+Event = namedtuple("Event", "start kind level peak duration direction angle t_start t_peak t_end wall",
+                   defaults=(None,))   # wall: epoch s at the start (where the map puts its dot)
 Ongoing = namedtuple("Ongoing", "kind level peak elapsed start")
 CornerOngoing = namedtuple("CornerOngoing", "direction level peak angle elapsed start")
 # one EVENT LOG table row; ongoing = still in progress (drawn dimmed at the top)
@@ -492,7 +493,7 @@ class EventDetector:
         if kind == CORNER:
             direction, angle = (LEFT if c["sign"] > 0 else RIGHT), abs(c["angle"])
         e = Event(wall_str(c["wall"]), kind, level_of(kind, c["peak"], self.th), c["peak"],
-                  t - c["t0"], direction, angle, c["t0"], c["t_peak"], t)
+                  t - c["t0"], direction, angle, c["t0"], c["t_peak"], t, c["wall"])
         if self.counting:   # outside a game: detected and logged, but not counted
             self.events.appendleft(e)
             self.run_events.append((time.strftime("%Y-%m-%d", time.localtime(c["wall"])), e))

@@ -21,7 +21,7 @@ from finish import FINISHED, LEFT_START, FinishWatcher
 from game import ARMED, BY_BUTTON, BY_FINISH, FINISHED as G_FINISHED, OVERTIME, RUNNING, GameTimer
 from track import Track, game_points
 
-SCALE = 0.1   # cm per camera px: radius 8 cm = 80 px
+SCALE = 0.1   # cm per camera px: START radius 8 cm = 80 px, FINISH trigger 15 cm = 150 px
 
 
 def fake_monitor(track):
@@ -77,7 +77,7 @@ def test_reaches_finish_after_leaving_start():
     t_end = drive(m, line((100, 300), (1300, 300)), t0)
     assert t_end is not None and m.game.end_reason == BY_FINISH and m.game.state(t_end + 50) == G_FINISHED
     x_end = m.kin.pos_px[0]
-    assert 1220 <= x_end <= 1230, x_end                   # within 8 cm (80 px) of FINISH
+    assert 1150 <= x_end <= 1160, x_end                   # within 15 cm (150 px, GAME_FINISH_TRIGGER_CM) of FINISH
     assert m.game.elapsed(t_end + 99) == t_end - t0            # frozen at that frame
     assert m._popup is not None and m._popup[0]["time"] == m.game.clock(t_end)
 
@@ -119,11 +119,67 @@ def test_marker_lost_at_finish_waits_until_seen():
     m = fake_monitor(tr)
     m.kin.pos_px = (100, 300)
     t0 = start_game(m)
-    assert drive(m, line((100, 300), (1200, 300)), t0) is None             # just outside the radius
+    assert drive(m, line((100, 300), (1140, 300)), t0) is None             # just outside the trigger (16 cm)
     m.kin.distance += 9.0                                                    # drove on unseen into FINISH
     assert drive(m, [None] * 20, t0 + 20) is None and m.game.active(t0 + 30)
     t_end = drive(m, [(1295, 302)], t0 + 30)                                 # seen again inside: ends
     assert t_end == t0 + 30 and m.game.end_reason == BY_FINISH
+
+
+# ------------------------------------------------------------------ FINISH trigger distance, passing between frames
+def _watcher(finish=(1300.0, 300.0)):
+    w = FinishWatcher((100.0, 300.0), finish)
+    w.update((100.0, 300.0), SCALE, 0.0)
+    return w
+
+
+def test_finish_passing_12cm_away_counts():
+    assert C.GAME_FINISH_TRIGGER_CM == 15.0 and C.GAME_FINISH_RADIUS_CM == 8.0
+    old = math.dist((1300, 420), (1300, 300)) * SCALE <= C.GAME_FINISH_RADIUS_CM     # 12 cm: missed before
+    w = _watcher()
+    out = [w.update((x, 420.0), SCALE, 150.0 + x * SCALE) for x in range(200, 1500, 10)]
+    assert not old and out.count(FINISHED) >= 1 and out.index(FINISHED) > 0
+    w = _watcher()                                                                   # 16 cm away: no
+    out = [w.update((x, 460.0), SCALE, 150.0 + x * SCALE) for x in range(200, 1500, 10)]
+    assert FINISHED not in out
+    w = FinishWatcher((100.0, 300.0), (1300.0, 300.0), radius_cm=20.0)               # track radius bigger: used
+    assert w.trigger == 20.0 and FinishWatcher(radius_cm=5.0).trigger == 15.0
+
+
+def test_finish_passed_between_two_frames():
+    w = _watcher()
+    assert w.update((900.0, 300.0), SCALE, 200.0) == LEFT_START
+    assert w.update((1100.0, 300.0), SCALE, 220.0) is None          # 20 cm before
+    assert w.update((1500.0, 300.0), SCALE, 260.0) == FINISHED      # 20 cm past: neither frame inside
+    w = _watcher()                                                   # same jump across a marker loss: no pass
+    w.update((1100.0, 300.0), SCALE, 220.0)
+    assert w.update(None, SCALE, 230.0) is None
+    assert w.update((1500.0, 300.0), SCALE, 260.0) is None
+    w = _watcher()                                                   # a segment that misses by 16 cm: no
+    w.update((1100.0, 140.0), SCALE, 220.0)
+    assert w.update((1500.0, 140.0), SCALE, 260.0) is None
+
+
+def test_start_zone_unchanged():
+    w = FinishWatcher((100.0, 300.0), (1300.0, 300.0))
+    assert w.radius == C.GAME_FINISH_RADIUS_CM == 8.0
+    assert w.update((100.0, 300.0), SCALE, 0.0) is None
+    assert w.update((179.0, 300.0), SCALE, 7.9) is None              # 7.9 cm: still in START (not 15 cm)
+    assert w.update((181.0, 300.0), SCALE, 8.1) == LEFT_START
+    assert w.update((300.0, 300.0), SCALE, 20.0) is None and w.left_start
+
+
+def test_finish_not_before_far_enough():
+    w = FinishWatcher((100.0, 300.0), (400.0, 300.0))                # 30 cm from START
+    w.update((100.0, 300.0), SCALE, 0.0)
+    w.update((200.0, 300.0), SCALE, 10.0)                            # left START
+    assert w.update((300.0, 300.0), SCALE, 20.0) is None             # 10 cm from FINISH, only 20 cm driven
+    assert w.update((500.0, 300.0), SCALE, 40.0) is None             # passed it between frames: still too short
+    assert w.distance < C.GAME_MIN_DISTANCE_CM
+    w.update((800.0, 300.0), SCALE, 70.0)
+    w.update((800.0, 600.0), SCALE, 100.0)
+    assert w.update((300.0, 600.0), SCALE, 150.0) is None            # far enough now, but 30 cm off
+    assert w.update((420.0, 300.0), SCALE, 165.0) == FINISHED        # back inside the trigger
 
 
 # ------------------------------------------------------------------ closed ring, START = FINISH
