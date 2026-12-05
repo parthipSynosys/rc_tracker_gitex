@@ -228,7 +228,7 @@ def test_views_render_in_every_state():
 
 def test_threshold_box_reads_config():
     table, notes = dashboard.threshold_rows()
-    assert table[0] == (NORMAL, "30", "30", "-") and table[2] == (HARD, "30", "30", "30")
+    assert table[0] == (NORMAL, "20", "25", "-") and table[2] == (HARD, "20", "25", "20")
     assert [r[0] for r in table] == [NORMAL, MEDIUM, HARD]
     assert dict(notes) == {"Brake capped at": "200", "Turning above": "25 deg/s", "Min. duration": "0.3 s",
                            "Live deadband": "5"}

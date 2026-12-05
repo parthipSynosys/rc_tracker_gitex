@@ -454,14 +454,14 @@ def test_acceleration_thresholds_unchanged_not_capped():
         assert [(e.kind, e.level, e.peak) for e in ev] == [(ACCEL, level, value)], (value, ev)
 
 
-def test_config_values_all_30_every_event_hard():
-    assert (C.BRAKE_NORMAL_MIN, C.BRAKE_MEDIUM_MIN, C.BRAKE_HARD_MIN, C.BRAKE_PEAK_MAX) == (30, 30, 30, 200)
-    assert (C.ACCEL_NORMAL_MIN, C.ACCEL_MEDIUM_MIN, C.ACCEL_HARD_MIN) == (30, 30, 30)
-    assert (C.CORNER_MEDIUM_MIN, C.CORNER_HARD_MIN) == (30, 30) and C.BRAKE_HARD_MIN <= C.BRAKE_PEAK_MAX
+def test_config_values_every_event_hard():
+    assert (C.BRAKE_NORMAL_MIN, C.BRAKE_MEDIUM_MIN, C.BRAKE_HARD_MIN, C.BRAKE_PEAK_MAX) == (25, 25, 25, 200)
+    assert (C.ACCEL_NORMAL_MIN, C.ACCEL_MEDIUM_MIN, C.ACCEL_HARD_MIN) == (20, 20, 20)
+    assert (C.CORNER_MEDIUM_MIN, C.CORNER_HARD_MIN) == (20, 20) and C.BRAKE_HARD_MIN <= C.BRAKE_PEAK_MAX
     th = thresholds_from_config()
-    assert th.brake_min * th.hyst == 15 and th.brake_peak_max == 200
-    for kind in (ACCEL, BRAKE, CORNER):
-        assert [level_of(kind, p, th) for p in (30, 31, 99, 200, 500)] == [HARD] * 5
+    assert th.brake_min * th.hyst == 12.5 and th.brake_peak_max == 200
+    for kind, lo in ((ACCEL, 20), (BRAKE, 25), (CORNER, 20)):
+        assert [level_of(kind, p, th) for p in (lo, lo + 1, 99, 200, 500)] == [HARD] * 5
     det = EventDetector()                  # config thresholds: real events at 35 / 60 / 250 -> all HARD
     out = []
     for i, value in enumerate((35, -60, 250, -250)):
