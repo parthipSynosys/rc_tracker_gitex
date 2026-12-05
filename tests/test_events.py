@@ -19,7 +19,7 @@ from kinematics import STOPPED, Kinematics
 HZ = 100
 # the values from the spec, fixed here so the tests do not depend on tuning in config.py
 TH = Thresholds(accel_min=20.0, accel_medium=50.0, accel_hard=100.0,
-                brake_min=50.0, brake_medium=100.0, brake_hard=150.0, brake_peak_max=150.0,
+                brake_min=40.0, brake_medium=100.0, brake_hard=150.0, brake_peak_max=200.0,
                 hyst=0.5, min_duration=0.3, glitch=300.0, glitch_hold=0.3,
                 corner_medium=50.0, corner_hard=100.0, turn=25.0, turn_hyst=0.5,
                 max_duration=5.0, corner_max_duration=5.0, corner_max_deg=360.0, rezero_still=1.0, offset_warn=1.0)
@@ -402,23 +402,24 @@ def test_one_csv_log():
 
 
 
-# ------------------------------------------------------------------ braking thresholds 50 / 100 / 150, peak cap
+# ------------------------------------------------------------------ braking thresholds 40 / 100 / 150, peak cap 200
 def test_braking_levels_and_peak_cap():
     det = EventDetector(thresholds=TH)
-    assert push(det, -40) == [] and det.count(BRAKE) == 0          # under 50: no event
-    for value, level, peak in ((-70, NORMAL, 70), (-120, MEDIUM, 120), (-150, HARD, 150), (-220, HARD, 150)):
+    assert push(det, -30) == [] and det.count(BRAKE) == 0          # under 40: no event
+    for value, level, peak in ((-60, NORMAL, 60), (-120, MEDIUM, 120), (-170, HARD, 170), (-200, HARD, 200),
+                               (-260, HARD, 200)):
         det = EventDetector(thresholds=TH)
         ev = push(det, value)
         assert [(e.kind, e.level, e.peak) for e in ev] == [(BRAKE, level, peak)], (value, ev)
         assert det.count(BRAKE, level) == 1
 
 
-def test_braking_ends_inside_25():
+def test_braking_ends_inside_20():
     det = EventDetector(thresholds=TH)
     t, ev = feed(det, 0, 0.5, -80.0)
-    t, ev2 = feed(det, t, 0.3, -30.0)   # 30 > 50 * 0.5: still braking
+    t, ev2 = feed(det, t, 0.3, -25.0)   # 25 > 40 * 0.5: still braking
     assert ev + ev2 == [] and det.ongoing is not None and det.ongoing.kind == BRAKE
-    t, ev3 = feed(det, t, 0.1, -20.0)   # inside 25: ends
+    t, ev3 = feed(det, t, 0.1, -15.0)   # inside 20: ends
     assert len(ev3) == 1 and abs(ev3[0].duration - 0.8) < 0.02 and ev3[0].level == NORMAL, ev3
 
 
@@ -427,16 +428,16 @@ def test_capped_braking_in_table_and_csv():
         path = os.path.join(d, "events_test.csv")
         det = EventDetector(log_path=path, thresholds=TH)
         t, _ = feed(det, 0, 0.5, 0.0)
-        t, _ = feed(det, t, 0.5, -220.0)
-        assert det.ongoing.peak == 150 and log_rows(det, 5)[0].peak == 150   # capped while in progress too
+        t, _ = feed(det, t, 0.5, -260.0)
+        assert det.ongoing.peak == 200 and log_rows(det, 5)[0].peak == 200   # capped while in progress too
         feed(det, t, 0.5, 0.0)
         row = log_rows(det, 5)[0]
-        assert (row.kind, row.level, row.peak) == (BRAKE, HARD, 150), row
+        assert (row.kind, row.level, row.peak) == (BRAKE, HARD, 200), row
         det.close()
         rows = list(csv.reader(open(path, encoding="utf-8")))
-        assert rows[1][1:4] == ["Braking", "HARD", "150.0"], rows[1]
+        assert rows[1][1:4] == ["Braking", "HARD", "200.0"], rows[1]
         n, xp = export_csv(det, d)
-        assert list(csv.reader(open(xp, encoding="utf-8")))[1][2:5] == ["Braking", "HARD", "150.0"]
+        assert list(csv.reader(open(xp, encoding="utf-8")))[1][2:5] == ["Braking", "HARD", "200.0"]
 
 
 def test_glitch_filter_unchanged_by_cap():
@@ -447,17 +448,17 @@ def test_glitch_filter_unchanged_by_cap():
 
 
 def test_acceleration_thresholds_unchanged_not_capped():
-    for value, level in ((30, NORMAL), (60, MEDIUM), (110, HARD), (180, HARD)):
+    for value, level in ((30, NORMAL), (60, MEDIUM), (110, HARD), (180, HARD), (260, HARD)):
         det = EventDetector(thresholds=TH)
         ev = push(det, value)
         assert [(e.kind, e.level, e.peak) for e in ev] == [(ACCEL, level, value)], (value, ev)
 
 
 def test_config_braking_values():
-    assert (C.BRAKE_NORMAL_MIN, C.BRAKE_MEDIUM_MIN, C.BRAKE_HARD_MIN, C.BRAKE_PEAK_MAX) == (50, 100, 150, 150)
+    assert (C.BRAKE_NORMAL_MIN, C.BRAKE_MEDIUM_MIN, C.BRAKE_HARD_MIN, C.BRAKE_PEAK_MAX) == (40, 100, 150, 200)
     assert (C.ACCEL_NORMAL_MIN, C.ACCEL_MEDIUM_MIN, C.ACCEL_HARD_MIN) == (20, 50, 100)
     th = thresholds_from_config()
-    assert th.brake_min * th.hyst == 25 and th.brake_peak_max == 150
+    assert th.brake_min * th.hyst == 20 and th.brake_peak_max == 200
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ from kinematics import IMU, Kinematics
 
 HZ = 100
 TH = Thresholds(accel_min=20.0, accel_medium=50.0, accel_hard=100.0,
-                brake_min=50.0, brake_medium=100.0, brake_hard=150.0, brake_peak_max=150.0,
+                brake_min=40.0, brake_medium=100.0, brake_hard=150.0, brake_peak_max=200.0,
                 hyst=0.5, min_duration=0.3, glitch=300.0, glitch_hold=0.3,
                 corner_medium=50.0, corner_hard=100.0, turn=25.0, turn_hyst=0.5,
                 max_duration=5.0, corner_max_duration=5.0, corner_max_deg=360.0, rezero_still=1.0,
@@ -120,8 +120,8 @@ def test_export_all_events_oldest_first_with_summary():
     assert summary[("Braking", "MEDIUM")] == "42" and summary[("Braking", "NORMAL")] == "42"
     assert summary[("Cornering", "MEDIUM")] == "42" and summary[("Braking", "Total")] == "84"
     assert ["thresholds", "type", "level", "min_cms2"] in rows
-    assert ["", "Braking", "NORMAL", "50"] in rows and ["", "Braking", "HARD", "150"] in rows
-    assert ["", "Braking", "peak max", "150"] in rows and ["", "Acceleration", "HARD", "100"] in rows
+    assert ["", "Braking", "NORMAL", "40"] in rows and ["", "Braking", "HARD", "150"] in rows
+    assert ["", "Braking", "peak max", "200"] in rows and ["", "Acceleration", "HARD", "100"] in rows
     assert ["", "Cornering", "MEDIUM", "50"] in rows
 
 

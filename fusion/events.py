@@ -35,6 +35,10 @@ is still accelerating and ~0 is cruising - neither is braking.
   (discarded unless the camera confirmed it beyond the limit) and a new one may start straight away.
 - Sensor clock: a jump back (millis() restart) or a gap > IMU_GAP_S drops the events in progress and
   restarts the timers, so nothing hangs on the old clock.
+- Driving game: start_game() clears counts / table and counts from then on (also into a per-game CSV);
+  end_game() finishes the events in progress (counted) and stops counting. While not counting
+  (counting = False, monitor.py outside a game) events are still detected, shown live and written to the
+  run's CSV, but they don't change the counts, the table or the score.
 """
 import csv
 import os
@@ -146,10 +150,12 @@ def export_dir():
     return d if d and os.path.isdir(d) else C.IMU_LOG_DIR
 
 
-def export_csv(det, directory, now=None):
-    """Write every event since the last reset (oldest first), then a summary (counts per type x level and
-    the thresholds used), to <directory>/events_export_<YYYYMMDD_HHMMSS>.csv. An existing file is never
-    overwritten (_2, _3 ... is added). Returns (number of events, path); raises OSError if it can't be written."""
+def export_csv(det, directory, now=None, score=None, game=None):
+    """Write every event since the last reset / game start (oldest first), then a summary (counts per type x
+    level and the thresholds used) and, with score (fusion/score.Score), the score breakdown, to
+    <directory>/events_export_<YYYYMMDD_HHMMSS>.csv. game: game number for the score section. An existing
+    file is never overwritten (_2, _3 ... is added). Returns (number of events, path); raises OSError if it
+    can't be written."""
     th = det.th
     stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
     os.makedirs(directory, exist_ok=True)
@@ -181,6 +187,14 @@ def export_csv(det, directory, now=None):
                 for lv, v in zip(CORNER_LEVELS if kind == CORNER else LEVELS, values):
                     w.writerow(["", NAMES[kind], lv, f"{v:g}"])
             w.writerow(["", NAMES[BRAKE], "peak max", f"{th.brake_peak_max:g}"])
+            if score is not None:
+                w.writerow([])
+                w.writerow(["score" + (f" game {game}" if game else ""), "category", "kept", "available",
+                            "lost", "detail"])
+                for c in score.categories:
+                    w.writerow(["", c.name, "--" if c.kept is None else c.kept, c.available,
+                                "" if c.lost is None else c.lost, c.detail])
+                w.writerow(["", "Total", "--" if score.total is None else score.total, score.available, "", ""])
     except BaseException:
         try:
             os.remove(path)   # no half-written file left behind
@@ -196,6 +210,8 @@ def log_rows(det, n):
     rows = []
     if det is None:
         return rows
+    if not getattr(det, "counting", True):   # outside a game: only the game's finished events
+        return [Row(e.start, e.kind, event_label(e), e.level, e.peak, e.duration, False) for e in det.events][:n]
     c = det.corner
     if c is not None:
         rows.append(Row(c.start, CORNER, f"{NAMES[CORNER]} {c.direction} {c.angle:.0f} deg", c.level, c.peak,
@@ -217,15 +233,38 @@ class EventDetector:
         self.log_path = log_path
         self._file = self._csv = None
         self.disconnected = False         # set by monitor.py while the sensor is gone
+        self.counting = True              # finished events go into counts / table (False: outside a game)
+        self.game_log_path = None         # per-game CSV (start_game)
+        self._gfile = self._gcsv = None
         self.reset()
 
-    def reset(self):
-        """Clear events and counts (RESET button / key r). The CSV keeps going."""
+    def _clear_counts(self):
         self.events = deque(maxlen=200)   # finished events of all types, newest first
         self.run_events = []              # every finished event since the reset, oldest first: (date, Event)
         self.counts = {(k, lv): 0 for k in TYPES for lv in LEVELS}
         self.corner_counts = {(lv, d): 0 for lv in CORNER_LEVELS for d in (LEFT, RIGHT)}
         self.last_corner = None           # newest finished cornering Event
+
+    def start_game(self, log_path=None):
+        """New game: clear counts / table (detection keeps going) and count from now on. An event already in
+        progress started before the game: it is dropped and starts again from here if it still lasts.
+        log_path: CSV for this game's events (None = none)."""
+        self._clear_counts()
+        self._cur = self._corner = None
+        self._close_game_log()
+        self.game_log_path, self.counting = log_path, True
+
+    def end_game(self):
+        """END GAME: events in progress are finished now (counted by the usual rules), then counting stops.
+        Returns the events finished here."""
+        done = self._end_all(self.t) if self.t is not None else []
+        self.counting = False
+        self._close_game_log()
+        return done
+
+    def reset(self):
+        """Clear events and counts (RESET button / key r). The CSV keeps going."""
+        self._clear_counts()
         self.accel = 0.0                  # latest accepted smoothed forward accel, cm/s^2
         self.t = None                     # time of the latest accepted reading
         self.glitches = 0                 # readings ignored as spikes
@@ -451,12 +490,14 @@ class EventDetector:
             direction, angle = (LEFT if c["sign"] > 0 else RIGHT), abs(c["angle"])
         e = Event(wall_str(c["wall"]), kind, level_of(kind, c["peak"], self.th), c["peak"],
                   t - c["t0"], direction, angle, c["t0"], c["t_peak"], t)
-        self.events.appendleft(e)
-        self.run_events.append((time.strftime("%Y-%m-%d", time.localtime(c["wall"])), e))
-        self.counts[(kind, e.level)] += 1
-        if kind == CORNER:
-            self.corner_counts[(e.level, direction)] += 1
-            self.last_corner = e
+        if self.counting:   # outside a game: detected and logged, but not counted
+            self.events.appendleft(e)
+            self.run_events.append((time.strftime("%Y-%m-%d", time.localtime(c["wall"])), e))
+            self.counts[(kind, e.level)] += 1
+            if kind == CORNER:
+                self.corner_counts[(e.level, direction)] += 1
+                self.last_corner = e
+            self._log_game(e)
         self._log(e)
         return e
 
@@ -473,7 +514,25 @@ class EventDetector:
         self._csv.writerow(csv_row(e))
         self._file.flush()  # events are rare: write each one straight away
 
+    def _log_game(self, e):
+        if self.game_log_path is None:
+            return
+        if self._gcsv is None:
+            os.makedirs(os.path.dirname(self.game_log_path) or ".", exist_ok=True)
+            self._gfile = open(self.game_log_path, "w", newline="", encoding="utf-8")
+            self._gcsv = csv.writer(self._gfile)
+            self._gcsv.writerow(CSV_HEADER)
+            print(f"Game event log: {self.game_log_path}")
+        self._gcsv.writerow(csv_row(e))
+        self._gfile.flush()
+
+    def _close_game_log(self):
+        if self._gfile is not None:
+            self._gfile.close()
+        self._gfile = self._gcsv = None
+
     def close(self):
+        self._close_game_log()
         if self._file is not None:
             self._file.close()
             self._file = self._csv = None

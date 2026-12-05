@@ -69,10 +69,10 @@ IMU_YAW_SIGN = 1            # set -1 if LEFT and RIGHT come out swapped
 ACCEL_NORMAL_MIN = 20.0     # speeding up harder than this starts an acceleration event
 ACCEL_MEDIUM_MIN = 50.0     # event peak from here = MEDIUM acceleration
 ACCEL_HARD_MIN = 100.0      # event peak from here = HARD acceleration
-BRAKE_NORMAL_MIN = 50.0     # braking harder than this starts a braking event (ends inside EVENT_HYST x this)
+BRAKE_NORMAL_MIN = 40.0     # braking harder than this starts a braking event (ends inside EVENT_HYST x this)
 BRAKE_MEDIUM_MIN = 100.0    # event peak from here = MEDIUM braking
 BRAKE_HARD_MIN = 150.0      # event peak from here = HARD braking (keep <= BRAKE_PEAK_MAX)
-BRAKE_PEAK_MAX = 150.0      # braking peaks are capped here (table, CSV, export); reaching it = HARD
+BRAKE_PEAK_MAX = 200.0      # braking peaks are capped here (table, CSV, export); an event at the cap is HARD
 EVENT_HYST = 0.5            # an event ends when the accel falls inside this fraction of its start threshold
 EVENT_MIN_DURATION_S = 0.3  # shorter events are bumps, not braking / accelerating
 EVENT_GLITCH_CM_S2 = 300.0  # raw readings bigger than this are spikes and are ignored
@@ -151,14 +151,72 @@ STATE_COLORS = {
     "REVERSING": (220, 110, 200),
 }
 TOAST_S = 3.0               # data view: how long the DOWNLOAD CSV message stays on screen (s)
-EVENT_COLORS = {            # data view: event type and level colours
-    "ACCEL": (90, 210, 90),
-    "BRAKE": (70, 70, 245),
-    "NORMAL": (0, 215, 255),
-    "MEDIUM": (0, 140, 255),
-    "HARD": (60, 60, 235),
-    "CORNER": (220, 120, 200),
+
+# ---------------------------------------------------------------- data view theme (BGR)
+THEME_NAME = "light"        # "light" = white + Locator blue, "dark" = the old dark look
+THEMES = {
+    "light": {
+        "bg": (250, 246, 242),          # page: very light blue-grey (RGB 242,246,250)
+        "card": (255, 255, 255),
+        "card_edge": (232, 226, 220),
+        "shadow": (226, 220, 214),      # soft shadow under the cards (None = none)
+        "text": (42, 23, 15),           # navy (RGB 15,23,42)
+        "label": (139, 116, 100),       # slate (RGB 100,116,139)
+        "dim": (184, 170, 158),         # dimmed values (zero counts, CRUISING / STOPPED)
+        "accent": (242, 97, 22),        # Locator blue #1661F2: card tops, score, buttons, timer
+        "accent_dark": (190, 70, 12),   # pressed button
+        "accel": (60, 165, 40),
+        "brake": (55, 55, 225),
+        "corner": (185, 70, 150),
+        "NORMAL": (11, 180, 245),       # level chips: amber / orange / red
+        "MEDIUM": (22, 115, 249),
+        "HARD": (38, 38, 220),
+        "chip_text": {"NORMAL": (42, 23, 15), "MEDIUM": (255, 255, 255), "HARD": (255, 255, 255)},
+        "ok": (60, 165, 40),            # sensor connected
+        "bad": (22, 115, 249),          # not connected / reconnecting / offset
+        "warn": (6, 119, 217),          # timer in the last GAME_WARN_S
+        "over": (38, 38, 220),          # overtime timer
+        "over_bg": (236, 236, 254),     # overtime card: light red
+        "bar_bg": (240, 232, 226),
+        "row_alt": (252, 250, 248),
+        "row_new": (254, 240, 232),     # newest finished event: light blue
+        "row_ongoing": (246, 244, 242),
+        "button_text": (255, 255, 255),
+        "disabled_bg": (240, 236, 232),
+        "disabled_text": (184, 170, 158),
+        "header_bg": (255, 255, 255),
+    },
+    "dark": {
+        "bg": (18, 18, 18), "card": (32, 30, 28), "card_edge": (58, 56, 54), "shadow": None,
+        "text": (235, 235, 235), "label": (150, 150, 150), "dim": (120, 120, 120),
+        "accent": (255, 190, 60), "accent_dark": (60, 60, 230),
+        "accel": (90, 210, 90), "brake": (70, 70, 245), "corner": (220, 120, 200),
+        "NORMAL": (0, 215, 255), "MEDIUM": (0, 140, 255), "HARD": (60, 60, 235),
+        "chip_text": {"NORMAL": (20, 20, 20), "MEDIUM": (20, 20, 20), "HARD": (20, 20, 20)},
+        "ok": (90, 210, 90), "bad": (0, 140, 255), "warn": (0, 190, 255), "over": (70, 70, 245),
+        "over_bg": (40, 36, 70), "bar_bg": (48, 46, 44), "row_alt": (38, 36, 34), "row_new": (56, 54, 52),
+        "row_ongoing": (44, 42, 40), "button_text": (255, 255, 255), "disabled_bg": (36, 34, 32),
+        "disabled_text": (85, 85, 85), "header_bg": (24, 22, 20),
+    },
 }
+THEME = THEMES[THEME_NAME]
+EVENT_COLORS = {k: THEME[v] for k, v in (("ACCEL", "accel"), ("BRAKE", "brake"), ("CORNER", "corner"),
+                                         ("NORMAL", "NORMAL"), ("MEDIUM", "MEDIUM"), ("HARD", "HARD"))}
+LOGO_FILE = _os.path.join(_ROOT, "docs", "locator_logo.png")   # header logo (large transparent PNG)
+LOGO_CACHE = _os.path.join(MAP_CACHE_DIR, "locator_logo_small.png")  # cropped small copy, made on first use
+BOARD_NAME = "RC Tracker"   # shown in the header next to DRIVING TEST
+
+# ---------------------------------------------------------------- driving game (data view)
+GAME_TIME_S = 30.0          # countdown per game; not ended at 0:00 -> OVERTIME (counts on in red)
+GAME_WARN_S = 10.0          # timer turns amber in the last this many seconds
+SCORE_POINTS = {"braking": 35, "acceleration": 25, "cornering": 25, "time": 15}   # out of 100
+SCORE_DEDUCT = {            # points lost per event, by type and level (a category never goes below 0)
+    "braking": {"NORMAL": 3, "MEDIUM": 7, "HARD": 12},
+    "acceleration": {"NORMAL": 2, "MEDIUM": 5, "HARD": 10},
+    "cornering": {"MEDIUM": 5, "HARD": 10},
+}
+TIME_PENALTY_EVERY_S = 4.0  # overtime: TIME_PENALTY_POINTS lost for every completed this many seconds
+TIME_PENALTY_POINTS = 1
 TURN_COLOR = (0, 180, 255)  # amber: turn lamp on the dashboard and blinkers on the car
 TRACK_COLOR = (255, 255, 255)
 START_COLOR = (0, 200, 0)

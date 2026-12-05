@@ -104,7 +104,7 @@ kept across reconnects.
 | Script | Keys |
 |---|---|
 | track_editor | left click add - right click / `u` undo - `c` clear - `l` loop on/off - `a` add marker position - `s` save - `q` quit |
-| monitor | `r` reset stats (or click RESET STATS) - `d` save every event since the reset as CSV to Downloads (or click DOWNLOAD CSV on the data view's EVENT LOG; folder: `EVENT_EXPORT_DIR`) - `f` full screen <-> windows (starts in windows: **Map**, **Data** and **Camera** each in their own window, drag them anywhere, e.g. the map onto a second screen) - `v` / Tab next view in full screen (camera, dashboard, map, data) - `m` map view in full screen - `q` / Esc quit |
+| monitor | `g` START GAME / END GAME on the data view (30 s timer, score out of 100; or click the button) - `r` reset stats (or click RESET STATS) - `d` save every event since the reset as CSV to Downloads (or click DOWNLOAD CSV on the data view's EVENT LOG; folder: `EVENT_EXPORT_DIR`) - `f` full screen <-> windows (starts in windows: **Map**, **Data** and **Camera** each in their own window, drag them anywhere, e.g. the map onto a second screen) - `v` / Tab next view in full screen (camera, dashboard, map, data) - `m` map view in full screen - `q` / Esc quit |
 
 ## Other
 - All settings (thresholds, windows, off-track distance, colours) are in `config.py`.

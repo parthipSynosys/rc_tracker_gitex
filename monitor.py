@@ -1,10 +1,11 @@
 """Main loop: python monitor.py
 
-Keys: r = reset stats | d = save the events since the reset as CSV (EVENT_EXPORT_DIR, default Downloads)
+Keys: g = START GAME / END GAME (data view game timer, GAME_TIME_S) | r = reset stats
+| d = save this game's events + score as CSV (EVENT_EXPORT_DIR, default Downloads)
 | f = full screen <-> windows | v = switch view in full screen (camera -> dashboard -> map -> data)
 | m = map view in full screen | q / Esc = quit.
 Windows mode (config SEPARATE_DATA_WINDOW): Map, Data and Camera each get their own window.
-The RESET STATS button on the dashboard and DOWNLOAD CSV on the data view's EVENT LOG can also be clicked.
+The RESET STATS button on the dashboard, and START / END GAME and DOWNLOAD CSV on the data view, can also be clicked.
 
 Motion sensor (ESP32 + MPU-6050, see README): position and speed come from the camera;
 accelerating / braking / turning come from the sensor only (config MOTION_SOURCE).
@@ -26,7 +27,9 @@ import numpy as np
 
 import config as C
 import dashboard
+import score
 from events import EventDetector, camera_turn, event_label, export_csv, export_dir, is_moving, is_stationary
+from game import GameTimer
 from imu_reader import ImuReader, stamp
 from imu_state import ImuState
 from kinematics import Kinematics, IMU, STRAIGHT, marker_facing
@@ -69,6 +72,8 @@ class Monitor:
         self._pause_reason = None
         self._imu_flushed = None       # t_pc of the last sensor-log flush
         self.events = EventDetector(os.path.join(C.IMU_LOG_DIR, f"events_{datetime.now():%Y%m%d_%H%M%S}.csv"))
+        self.events.counting = False   # events count only during a game (START GAME)
+        self.game = GameTimer()
         self._imu_connected = False
         self._imu_csv_file = self._imu_csv = None
         self._last_turn = STRAIGHT
@@ -83,6 +88,27 @@ class Monitor:
         self._flash_until = time.perf_counter() + 0.3
         print("Stats reset.")
 
+    def toggle_game(self):
+        """START GAME / END GAME (button / key g). START clears the counts, table and score and opens a CSV for
+        this game; END finishes the events in progress (counted) and freezes the time and score."""
+        now = time.perf_counter()
+        g = self.game
+        if g.active(now):
+            g.end(now)
+            for e in self.events.end_game():
+                print(f"EVENT {e.start}  {event_label(e)} {e.level}  peak {e.peak:.0f} cm/s2  {e.duration:.1f} s")
+            sc = score.for_game(g, self.events, now)
+            total = "--" if sc.total is None else sc.total
+            parts = ", ".join(f"{c.name.lower()} {'--' if c.kept is None else c.kept}/{c.available}" for c in sc.categories)
+            print(f"[{stamp()}] GAME #{g.number} ended at {g.clock(now)} ({g.elapsed(now):.1f} s) - "
+                  f"score {total}/{sc.available} ({parts})")
+        else:
+            g.start(now)
+            g.sensor = self._imu_connected
+            self.events.start_game(os.path.join(C.IMU_LOG_DIR,
+                                                f"events_{datetime.now():%Y%m%d_%H%M%S}_game{g.number}.csv"))
+            print(f"[{stamp()}] GAME #{g.number} started - {C.GAME_TIME_S:g} s")
+
     def export_events(self):
         """DOWNLOAD CSV (button / key d): every event since the last reset -> EVENT_EXPORT_DIR, written
         directly (no dialog). Shows the result as a toast and prints it. Returns True / False / None (no events)."""
@@ -93,7 +119,9 @@ class Monitor:
         else:
             self._dl_flash_until = now + 0.3
             try:
-                n, path = export_csv(self.events, export_dir())
+                g = getattr(self, "game", None)
+                n, path = export_csv(self.events, export_dir(), score=score.for_game(g, self.events, now),
+                                     game=g.number if g is not None and g.number else None)
                 msg, ok = f"Saved {n} event{'s' if n != 1 else ''} -> {path}", True
             except Exception as e:   # e.g. folder not writable: report it, keep running
                 reason = getattr(e, "strerror", None) or str(e) or type(e).__name__
@@ -109,9 +137,12 @@ class Monitor:
             return  # the reset button only exists on the dashboard / data view
         s, ox, oy = self._disp
         px, py = (x - ox) / s, (y - oy) / s  # screen -> dashboard coordinates
-        bx, by, bw, bh = dashboard.RESET_BTN
-        if bx <= px <= bx + bw and by <= py <= by + bh:
+        bx, by, bw, bh = dashboard.RESET_BTN     # (0, 0, 0, 0) = not on screen
+        if bw and bx <= px <= bx + bw and by <= py <= by + bh:
             self.reset()
+        bx, by, bw, bh = dashboard.GAME_BTN
+        if bw and bx <= px <= bx + bw and by <= py <= by + bh:
+            self.toggle_game()
         bx, by, bw, bh = dashboard.DOWNLOAD_BTN   # (0, 0, 0, 0) = disabled / not on screen
         if bw and bx <= px <= bx + bw and by <= py <= by + bh:
             self.export_events()
@@ -204,7 +235,8 @@ class Monitor:
                 out = dash(FULL_WIN)
                 self._disp = (1.0, 0, 0)
             elif self.view == "data":
-                out = dashboard.render_data(self.kin, info, pressed, self._win_size(FULL_WIN), self.events, dl, toast)
+                out = dashboard.render_data(self.kin, info, pressed, self._win_size(FULL_WIN), self.events, dl, toast,
+                                            self.game, now)
                 self._disp = (1.0, 0, 0)
             else:
                 out = dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
@@ -216,7 +248,7 @@ class Monitor:
                                                      self._win_size(MAP_WIN)))
             cv2.imshow(DATA_WIN, dashboard.render_data(self.kin, info, pressed,
                                                        self._win_size(DATA_WIN, (100, 100), (540, 621)),
-                                                       self.events, dl, toast))
+                                                       self.events, dl, toast, self.game, now))
             self._disp = (1.0, 0, 0)
         else:
             cv2.imshow(CAM_WIN, self._fit(CAM_WIN, frame)[0])
@@ -286,6 +318,8 @@ class Monitor:
                 self.events.cancel()
                 self.events.disconnected = True
         self.kin.imu = self.imu if connected else None
+        if connected and self.game.active(now_pc):
+            self.game.sensor = True    # the score's event categories count for this game
         reason = self.events.pause_reason
         if reason != self._pause_reason:
             self._pause_reason = reason
@@ -420,6 +454,8 @@ class Monitor:
                     self.reset()
                 elif k == ord("d"):
                     self.export_events()
+                elif k == ord("g"):
+                    self.toggle_game()
                 elif k == ord("f"):
                     self.fullscreen = not self.fullscreen
                     self._setup_windows()
