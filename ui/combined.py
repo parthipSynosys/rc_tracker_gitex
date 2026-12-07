@@ -648,7 +648,7 @@ def _register_banner(g):
     g.T(text, x0 + 38, y1 - 12, 0.6, TEXT, 2)
 
 
-_END_LABEL = {"finish": "FINISH", "button": "ENDED"}
+_END_LABEL = {"finish": "FINISH", "button": "ENDED", "time": "TIME UP"}
 
 
 def summary_columns(summary):

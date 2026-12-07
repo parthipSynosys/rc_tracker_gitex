@@ -249,9 +249,37 @@ def test_preview_writes_data_preview():
         assert tuple(int(v) for v in img[1075, 960]) == C.THEME["bg"]
 
 
+def test_game_ends_by_itself_at_the_overtime_limit():
+    saved = C.IMU_LOG_DIR, C.GAME_MAX_OVERTIME_S
+    with tempfile.TemporaryDirectory() as d:
+        C.IMU_LOG_DIR, C.GAME_MAX_OVERTIME_S = d, 30.0
+        try:
+            m = _fake_monitor(EventDetector(thresholds=TH))
+            reported = []
+            m.session = None
+            m._report_result = lambda now: reported.append(now)
+            monitor.Monitor._begin_game(m, 100.0)
+            g = m.game
+            monitor.Monitor._check_time_limit(m, 100.0 + g.duration + 29.9)   # -0:29: still running
+            assert g.active(160.0) and g.state(159.9) == OVERTIME
+            monitor.Monitor._check_time_limit(m, 100.0 + g.duration + 30.4)   # loop a bit late
+            assert g.t_end == 100.0 + g.duration + 30.0 and g.end_reason == "time"
+            assert g.clock(500.0) == "-0:30" and not m.events.counting
+            monitor.Monitor._check_time_limit(m, 600.0)                      # already over: nothing more
+            assert g.t_end == 100.0 + g.duration + 30.0
+
+            C.GAME_MAX_OVERTIME_S = None                                     # no limit: overtime counts on
+            monitor.Monitor._begin_game(m, 1000.0)
+            monitor.Monitor._check_time_limit(m, 5000.0)
+            assert m.game.active(5000.0)
+        finally:
+            C.IMU_LOG_DIR, C.GAME_MAX_OVERTIME_S = saved
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:
         fn()
         print("PASS", fn.__name__)
     print(f"{len(tests)} tests passed")
+

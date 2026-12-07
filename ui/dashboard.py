@@ -722,7 +722,8 @@ def _render_data_wide(kin, info, pressed, W, H, events=None, download_pressed=Fa
         elif over_now:
             lab, lab_col, c_col = f"OVERTIME  -  Game #{n}", THM["over"], THM["over"]
         else:
-            how = "FINISHED - reached FINISH" if game.end_reason == G.BY_FINISH else "ENDED - button"
+            how = {G.BY_FINISH: "FINISHED - reached FINISH", G.BY_TIME: "TIME UP - overtime limit"}.get(
+                game.end_reason, "ENDED - button")
             lab, lab_col = f"{how}  |  Game #{n}", THM["ok"] if game.end_reason == G.BY_FINISH else DIM
             c_col = THM["over"] if rem < 0 else TEXT
     T(lab, 1145, r1 + 42, 0.65, lab_col, 2 if over_now else 1)

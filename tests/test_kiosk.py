@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 from urllib.parse import parse_qs, urlparse
 
@@ -834,6 +835,22 @@ def test_countdown_ui_and_old_calls_still_work():
     with tempfile.TemporaryDirectory() as d:
         combined.write_preview(os.path.join(d, "c.png"))
         assert os.path.isfile(os.path.join(d, "c_countdown.png"))
+
+
+def test_end_session_command_ends_only_the_running_kiosk_game():
+    from game import GameTimer
+    ended = []
+    g = GameTimer()
+    m = types.SimpleNamespace(backend=None, game=g, session=None,
+                              _end_game=lambda now, why: (g.end(now, why), ended.append((now, why))))
+    monitor.Monitor._on_command(m, {"type": "end_session", "session_id": "s-1"}, 5.0)   # no game: ignored
+    assert ended == []
+    g.start(0.0)
+    m.session = dict(session_id="s-1", player_name="Aisha K.", attempt=1, max_attempts=3)
+    monitor.Monitor._on_command(m, {"type": "end_session", "session_id": "other"}, 34.0)  # not this game
+    assert ended == [] and g.active(34.0)
+    monitor.Monitor._on_command(m, {"type": "end_session", "session_id": "s-1", "reason": "play_again"}, 34.0)
+    assert ended == [(34.0, BY_BUTTON)] and g.clock(99.0) == "-0:04"
 
 
 if __name__ == "__main__":

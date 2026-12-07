@@ -46,7 +46,7 @@ import score
 from events import EventDetector, camera_turn, event_label, export_csv, export_dir, is_moving, is_stationary
 from finish import FINISHED, LEFT_START, FinishWatcher
 from followline import FollowLine
-from game import BY_BUTTON, BY_FINISH, GameTimer
+from game import BY_BUTTON, BY_FINISH, BY_TIME, GameTimer
 from imu_reader import ImuReader, stamp
 from imu_state import ImuState
 from kinematics import Kinematics, IMU, STRAIGHT, marker_facing
@@ -215,7 +215,7 @@ class Monitor:
         print(f"[{stamp()}] GAME #{g.number} started - {C.GAME_TIME_S:g} s")
 
     def _end_game(self, now, reason):
-        """END GAME (button) or FINISH reached: freeze time and score, count the events in progress."""
+        """END GAME (button), FINISH reached or time up: freeze time and score, count the events in progress."""
         g = self.game
         g.end(now, reason)
         for e in self.events.end_game():
@@ -229,7 +229,8 @@ class Monitor:
         else:
             parts = ", ".join(f"{c.name.lower()} {'--' if c.kept is None else c.kept}/{c.available}"
                               for c in sc.categories)
-            print(f"[{stamp()}] GAME #{g.number} ended (button) at {g.clock(now)} ({g.elapsed(now):.1f} s) - "
+            how = "time up" if reason == BY_TIME else "button"
+            print(f"[{stamp()}] GAME #{g.number} ended ({how}) at {g.clock(now)} ({g.elapsed(now):.1f} s) - "
                   f"score {total}/{sc.available} ({parts})")
         Monitor._report_result(self, now)   # kiosk: post this result (via the class so test doubles work too)
 
@@ -321,6 +322,9 @@ class Monitor:
         if isinstance(cmd, dict) and cmd.get("type") == "player_summary":
             self._on_summary(cmd, now)
             return
+        if isinstance(cmd, dict) and cmd.get("type") == "end_session":
+            Monitor._on_end_session(self, cmd, now)
+            return
         if not isinstance(cmd, dict) or cmd.get("type") != "start_session":
             print(f"[{stamp()}] KIOSK: ignored unknown command {cmd.get('type') if isinstance(cmd, dict) else cmd!r}")
             return
@@ -349,6 +353,17 @@ class Monitor:
         self._status_due = now           # tell the backend about the countdown at once
         b.ack(sid, True)
         print(f"[{stamp()}] KIOSK session {sid[:8]}: {name or 'driver'} attempt {att}/{mx} - countdown {cd:g} s")
+
+    def _on_end_session(self, cmd, now):
+        """Kiosk "Play again" in overtime: end this session's game now, exactly like END GAME (the result is
+        posted as usual). Ignored for any other session or when no game is running."""
+        s, g = self.session, self.game
+        sid = cmd.get("session_id")
+        if s is None or s["session_id"] != sid or not g.active(now):
+            print(f"[{stamp()}] KIOSK: end_session for {str(sid)[:8]} ignored - not the running game")
+            return
+        print(f"[{stamp()}] KIOSK session {sid[:8]}: Play again pressed on the kiosk - ending the game")
+        self._end_game(now, BY_BUTTON)
 
     def _on_summary(self, cmd, now):
         """player_summary: show the results popup (UI only, no ack). Ignored while a game or countdown runs."""
@@ -473,6 +488,16 @@ class Monitor:
             self._begin_game(now)
         elif r == FINISHED and g.active(now):
             self._end_game(now, BY_FINISH)
+
+    def _check_time_limit(self, now=None):
+        """Every loop: the overtime reached GAME_MAX_OVERTIME_S (-0:30) -> the game ends by itself, like END GAME.
+        The end time is the limit itself, so the result always says exactly -0:30 however late the loop runs."""
+        now = time.perf_counter() if now is None else now
+        g = self.game
+        limit = C.GAME_MAX_OVERTIME_S
+        if g.time_up(now, limit):
+            g.end(g.t_start + g.duration + limit, BY_TIME)   # timer frozen at -0:30 ...
+            self._end_game(now, BY_TIME)                     # ... the rest exactly like END GAME
 
     def export_events(self):
         """DOWNLOAD CSV (button / key d): every event since the last reset -> EVENT_EXPORT_DIR, written
@@ -868,6 +893,7 @@ class Monitor:
                 frame = self.tracker.read()
                 self._camera_ok = frame is not None
                 self._tick_backend()     # kiosk: commands, countdown -> START GAME, status (no-op when disabled)
+                self._check_time_limit()  # -0:30 overtime: the game ends by itself
                 if frame is None:
                     if cv2.waitKey(10) & 0xFF in (ord("q"), 27):
                         break

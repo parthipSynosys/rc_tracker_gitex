@@ -217,6 +217,7 @@ BOARD_NAME = "RC Tracker"   # shown in the header next to DRIVING TEST
 
 # ---------------------------------------------------------------- driving game (data view)
 GAME_TIME_S = 30.0          # countdown per game; not ended at 0:00 -> OVERTIME (counts on in red)
+GAME_MAX_OVERTIME_S = 30.0  # overtime reaches -0:30 -> the game ends by itself (end_reason "time"); None = no limit
 GAME_WARN_S = 10.0          # timer turns amber in the last this many seconds
 SCORE_POINTS = {"braking": 35, "acceleration": 25, "cornering": 25, "time": 15}   # out of 100
 SCORE_DEDUCT = {            # points lost per event, by type and level (a category never goes below 0)

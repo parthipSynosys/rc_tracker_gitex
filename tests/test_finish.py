@@ -236,7 +236,7 @@ def test_data_view_shows_how_it_ended():
     det = EventDetector()
     from kinematics import Kinematics
     kin = Kinematics()
-    for reason in (BY_FINISH, BY_BUTTON):
+    for reason in (BY_FINISH, BY_BUTTON, "time"):
         g = GameTimer(); g.start(0.0); g.end(20.0, reason)
         img = dashboard.render_data(kin, None, False, (1920, 1080), det, game=g, now=30.0)
         assert img.shape == (1080, 1920, 3)

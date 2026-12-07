@@ -1,7 +1,7 @@
 """Driving game timer. Pure Python: every method takes `now` (time.perf_counter() seconds), so it is testable.
 
 READY (no game yet) -> START -> RUNNING (countdown GAME_TIME_S -> 0:00) -> OVERTIME (keeps counting)
--> END (button, or the car reached FINISH) -> FINISHED (time frozen) -> START -> the next game (number + 1).
+-> END (button, the car reached FINISH, or GAME_MAX_OVERTIME_S of overtime) -> FINISHED (time frozen) -> START -> the next game (number + 1).
 GAME_AUTO_START: START arms the game (ARMED) and the timer starts when the car leaves the START zone.
 """
 import math
@@ -9,7 +9,7 @@ import math
 import config as C
 
 READY, ARMED, RUNNING, OVERTIME, FINISHED = "READY", "ARMED", "RUNNING", "OVERTIME", "FINISHED"
-BY_FINISH, BY_BUTTON = "finish", "button"   # how a game ended
+BY_FINISH, BY_BUTTON, BY_TIME = "finish", "button", "time"   # how a game ended (BY_TIME: overtime limit)
 
 
 class GameTimer:
@@ -19,7 +19,7 @@ class GameTimer:
         self.t_start = None
         self.t_end = None
         self.armed = False        # waiting for the car to leave START (GAME_AUTO_START)
-        self.end_reason = None    # BY_FINISH / BY_BUTTON once ended
+        self.end_reason = None    # BY_FINISH / BY_BUTTON / BY_TIME once ended
         self.sensor = False       # set by monitor.py: the sensor was connected at some point during this game
 
     def arm(self):
@@ -70,6 +70,10 @@ class GameTimer:
 
     def overtime(self, now):
         return max(0.0, self.elapsed(now) - self.duration)
+
+    def time_up(self, now, max_overtime):
+        """Running and the overtime has reached `max_overtime` seconds (None = no limit)."""
+        return max_overtime is not None and self.active(now) and self.overtime(now) >= max_overtime
 
     def clock(self, now):
         """Timer text: '0:30' counting down (whole seconds rounded up), '-0:04' in overtime (completed seconds)."""
