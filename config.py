@@ -1,10 +1,10 @@
 """All tunable settings for the ArUco tracker. Edit values here, not in the code."""
 
 # ---------------------------------------------------------------- camera
-CAMERA_INDEX = 0          # which camera to open (on this PC index 0 doesn't open; 1 works)
+CAMERA_INDEX = 0         # which camera to open (0 = built-in laptop webcam; 1 = external Logitech C930e)
 FRAME_WIDTH = 1280          # requested capture width in px
 FRAME_HEIGHT = 720          # requested capture height in px
-CAMERA_FOURCC = "MJPG"      # MJPG gives full frame rate at 720p on the C930e ("" = driver default)
+CAMERA_FOURCC = "MJPG"          # "" = driver default (built-in webcam); set "MJPG" for full frame rate on the C930e
 
 # ---------------------------------------------------------------- marker
 ARUCO_DICT = "DICT_6X6_250"  # dictionary the marker was generated from
@@ -236,6 +236,25 @@ GAME_AUTO_START = False     # True: START GAME arms the game; the timer starts w
 FINISH_POPUP_S = 5.0        # map: how long the FINISH! card stays
 TIME_PENALTY_EVERY_S = 4.0  # overtime: TIME_PENALTY_POINTS lost for every completed this many seconds
 TIME_PENALTY_POINTS = 1
+
+# ---------------------------------------------------------------- FOLLOW LINE mode (header switch / key l)
+# Demo while no customer is driving: the car follows the line on its own, the screen shows only the map and a
+# vehicle card (no accel / braking / cornering). Three checkpoints along the route raise a popup + toast in order.
+FOLLOW_TITLE = "LIVE FLEET TRACKING"
+FOLLOW_SUBTITLE = "Autonomous line follower . Dubai city circuit"   # " . " is drawn as a middle dot
+FOLLOW_DRIVER = "John Doe"
+FOLLOW_VEHICLE = "Hiace U86734"
+FOLLOW_ADDRESS = "Sheikh Zayed Road, Trade Centre 1, Dubai, United Arab Emirates"
+FOLLOW_CHECKPOINTS = (      # (where on the route in % of its length, map label, message when the car gets there)
+    (20.0, "TASK", f"Task assigned to driver {FOLLOW_DRIVER}"),
+    (50.0, "FUEL", "Fuel added"),
+    (80.0, "INSPECT", "Inspection done"),
+)
+FOLLOW_REACH_CM = 12.0      # a checkpoint counts as reached within this distance (cm)
+FOLLOW_ZONE_CM = 25.0       # "Geozone" on the vehicle card: within this distance of a checkpoint
+FOLLOW_POPUP_S = 4.0        # how long the bubble over the reached checkpoint stays (s)
+FOLLOW_TOAST_S = 4.0        # how long the toast at the bottom stays (s)
+
 TURN_COLOR = (0, 180, 255)  # amber: turn lamp on the dashboard and blinkers on the car
 TRACK_COLOR = (255, 255, 255)
 START_COLOR = (0, 200, 0)

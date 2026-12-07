@@ -4,7 +4,9 @@ Keys: g / space = START GAME / END GAME (data view game timer, GAME_TIME_S; the 
 FINISH, see fusion/finish.py) | r = reset stats
 | d = save this game's events + score as CSV (EVENT_EXPORT_DIR, default Downloads)
 | f = full screen <-> windows | v = switch view in full screen (camera -> dashboard -> map -> data)
-| m = map view in full screen | q / Esc = quit.
+| m = map view in full screen | l = FOLLOW LINE on / off (also the switch in the header) | q / Esc = quit.
+FOLLOW LINE (combined screen): demo while no customer drives - the car follows the line on its own, the screen shows
+the map, a vehicle card and three checkpoints (ui/follow.py); each one reached pops a bubble + toast. No game then.
 Windows mode: config COMBINED_VIEW = one window with map + dashboard (ui/combined.py; also the full-screen
 "dashboard" view) and the Camera window beside it; else (SEPARATE_DATA_WINDOW) Map, Data and Camera each get their own window.
 The RESET STATS button on the dashboard, and START / END GAME and DOWNLOAD CSV on the data view, can also be clicked.
@@ -30,9 +32,11 @@ import numpy as np
 import combined
 import config as C
 import dashboard
+import follow
 import score
 from events import EventDetector, camera_turn, event_label, export_csv, export_dir, is_moving, is_stationary
 from finish import FINISHED, LEFT_START, FinishWatcher
+from followline import FollowLine
 from game import BY_BUTTON, BY_FINISH, GameTimer
 from imu_reader import ImuReader, stamp
 from imu_state import ImuState
@@ -81,6 +85,9 @@ class Monitor:
         self.game = GameTimer()
         self.finish = FinishWatcher()  # START left / FINISH reached (camera position)
         self._popup = None             # (FINISH! card dict, perf_counter() until) on the map
+        self.follow = False            # FOLLOW LINE mode (header switch / key l)
+        self.followline = FollowLine(self.track)
+        self._fl_event = None          # (Checkpoint, perf_counter() when reached): bubble + toast
         self._imu_connected = False
         self._imu_csv_file = self._imu_csv = None
         self._last_turn = STRAIGHT
@@ -116,6 +123,32 @@ class Monitor:
                 print(f"[{stamp()}] GAME #{g.number} armed - the timer starts when the car leaves START")
             else:
                 self._begin_game(now)
+
+    def toggle_follow(self):
+        """FOLLOW LINE on / off (header switch / key l). Turning it on ends a running game (cancels an armed one)
+        and starts the checkpoints from the first one."""
+        now = time.perf_counter()
+        self.follow = not self.follow
+        self._fl_event = None
+        if self.follow:
+            g = self.game
+            if g.active(now):
+                self._end_game(now, BY_BUTTON)
+            elif g.armed:
+                g.cancel()
+            self._popup = None
+            self.followline.reset()
+        print(f"[{stamp()}] FOLLOW LINE " + ("on - the car drives the line, checkpoints armed" if self.follow
+                                             else "off - back to the driver test"))
+
+    def _check_follow(self):
+        """Per camera frame in FOLLOW LINE mode: vehicle status + checkpoint reached -> bubble + toast."""
+        k = self.kin
+        self.followline.observe(k.pos_px is not None, k.speed > C.STOP_SPEED + C.STOP_HYST)
+        cp = self.followline.update(k.pos_px, k.scale)
+        if cp is not None:
+            self._fl_event = (cp, time.perf_counter())
+            print(f"[{stamp()}] CHECKPOINT {cp.index + 1}/{len(self.followline.points)}: {cp.message}")
 
     def _begin_game(self, now):
         """The timer starts: count events from now on."""
@@ -189,6 +222,10 @@ class Monitor:
         bx, by, bw, bh = dashboard.RESET_BTN     # (0, 0, 0, 0) = not on screen
         if bw and bx <= px <= bx + bw and by <= py <= by + bh:
             self.reset()
+        bx, by, bw, bh = dashboard.FOLLOW_BTN    # FOLLOW LINE switch (combined / follow screen header)
+        if bw and bx <= px <= bx + bw and by <= py <= by + bh:
+            self.toggle_follow()
+            return
         bx, by, bw, bh = dashboard.GAME_BTN
         if bw and bx <= px <= bx + bw and by <= py <= by + bh:
             self.toggle_game()
@@ -285,10 +322,16 @@ class Monitor:
         dl = now < self._dl_flash_until
         toast = self._toast[:2] if self._toast and now < self._toast[2] else None
         popup = self._popup[0] if self._popup and now < self._popup[1] else None   # FINISH! card on the map
+        dashboard.FOLLOW_BTN = (0, 0, 0, 0)      # only the screens that draw the switch make it clickable
         dash = lambda win: dashboard.render(self.kin, self.track, info, self.trail, self.frame_size, pressed,
                                             self._win_size(win), popup)
-        both = lambda win: combined.render_combined(self.kin, self.track, info, self.trail, self.frame_size,
-                                                    self._win_size(win), self.events, self.game, now, popup, dl, toast)
+
+        def both(win):   # combined screen, or the FOLLOW LINE screen in its place
+            if self.follow:
+                return follow.render_follow(self.kin, self.track, info, self.frame_size, self._win_size(win),
+                                            self.followline, now, self._fl_event)
+            return combined.render_combined(self.kin, self.track, info, self.trail, self.frame_size,
+                                            self._win_size(win), self.events, self.game, now, popup, dl, toast)
         if self.fullscreen:
             if self.view == "camera":
                 cv2.putText(frame, "v: next view   f: windows   r: reset   q: quit", (10, frame.shape[0] - 12),
@@ -342,6 +385,8 @@ class Monitor:
         else:
             self.kin.update_lost(t)
         self._check_finish(info)   # game: left START / reached FINISH (camera position only)
+        if self.follow:
+            self._check_follow()   # FOLLOW LINE: checkpoints (camera position only)
         self._draw_camera(frame, det, info)
         self._log_csv(t, det, info)
         self._print(t, info)
@@ -442,16 +487,18 @@ class Monitor:
         draw_detection(frame, det)
         k = self.kin
         spd = f"{k.speed:.1f}" if k.pos_px is not None else "--"  # camera speed is unknown while lost
-        txt = f"{k.state}  {spd} cm/s  {k.accel:+.0f} cm/s2"
-        if k.turn != STRAIGHT:
-            txt += f"  TURN {k.turn}"
-        if k.source == IMU and not k.sensor_ok:
-            txt += "  (waiting for sensor)"
+        if self.follow:   # FOLLOW LINE: camera only - no accel / turn / sensor
+            txt, col = f"FOLLOW LINE  {spd} cm/s", (255, 255, 255)
+        else:
+            txt, col = f"{k.state}  {spd} cm/s  {k.accel:+.0f} cm/s2", C.STATE_COLORS.get(k.state, (255, 255, 255))
+            if k.turn != STRAIGHT:
+                txt += f"  TURN {k.turn}"
+            if k.source == IMU and not k.sensor_ok:
+                txt += "  (waiting for sensor)"
         if info is not None:
             txt += f"  {'ON' if info['on_track'] else 'OFF'} TRACK {info['dist_cm']:.1f}cm"
         cv2.rectangle(frame, (0, 0), (frame.shape[1], 30), (0, 0, 0), -1)
-        cv2.putText(frame, txt, (10, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                    C.STATE_COLORS.get(k.state, (255, 255, 255)), 2, cv2.LINE_AA)
+        cv2.putText(frame, txt, (10, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2, cv2.LINE_AA)
 
     # ------------------------------------------------------------ csv / terminal
     def _open_csv(self):
@@ -481,6 +528,8 @@ class Monitor:
 
     def _print(self, t, info):
         k = self.kin
+        if self.follow:   # FOLLOW LINE: checkpoints print on their own; no sensor states in the terminal
+            return
         changed = k.state != self._last_state or k.turn != self._last_turn
         if not changed and t - self._last_print < C.PRINT_INTERVAL_S:
             return
@@ -524,8 +573,10 @@ class Monitor:
                     self.reset()
                 elif k == ord("d"):
                     self.export_events()
-                elif k in (ord("g"), ord(" ")):   # START / STOP
+                elif k in (ord("g"), ord(" ")) and not self.follow:   # START / STOP (no game in FOLLOW LINE)
                     self.toggle_game()
+                elif k == ord("l"):
+                    self.toggle_follow()
                 elif k == ord("f"):
                     self.fullscreen = not self.fullscreen
                     self._setup_windows()

@@ -45,6 +45,7 @@ PW, PH = 360, 414              # telemetry panel size at 1080p (scaled with the 
 RESET_BTN = (0, 0, 0, 0)       # x, y, w, h in screen px - updated by render(), clicked in monitor.py (0 = none)
 GAME_BTN = (0, 0, 0, 0)        # START GAME / END GAME on the GAME TIMER card (window px, wide data view only)
 DOWNLOAD_BTN = (0, 0, 0, 0)    # DOWNLOAD CSV on the EVENT LOG (window px, wide data view only; 0 = not clickable)
+FOLLOW_BTN = (0, 0, 0, 0)      # FOLLOW LINE switch in the combined / follow screen header (window px; 0 = not shown)
 
 _base_cache = {}
 _last_heading = -math.pi / 2   # car points up until it has moved

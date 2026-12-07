@@ -166,8 +166,10 @@ def update_marks(events, here, wall=None):
 
 
 # ------------------------------------------------------------------ the map card
-def _map_card(kin, track, info, trail, frame_size, size, events, game, now, popup, u):
-    """The board map at `size` (px) with route progress, event dots, start line and the car."""
+def _map_card(kin, track, info, trail, frame_size, size, events, game, now, popup, u, overlay=None, status=None):
+    """The board map at `size` (px) with route progress, event dots, start line and the car.
+    overlay(img, to_screen, u) -> img draws extra marks under the car (FOLLOW LINE checkpoints);
+    status replaces the camera / sensor chip text (bottom right)."""
     global _heading
     w, h = size
     ui = max(0.6, min(2.0, h / 700))
@@ -235,6 +237,8 @@ def _map_card(kin, track, info, trail, frame_size, size, events, game, now, popu
             cv2.circle(img, (c[0] + 1, c[1] + 2), r + 2, (20, 20, 20), -1, AA)
             cv2.circle(img, c, r + 2, (255, 255, 255), -1, AA)
             cv2.circle(img, c, r, KIND_COL.get(kind, BLUE), -1, AA)
+    if overlay is not None:
+        img = overlay(img, to_screen, u)
 
     # car: navigation arrow in a white disc (grey when the marker is lost)
     car = to_screen(kin.pos_px) if kin.pos_px is not None else None
@@ -275,7 +279,9 @@ def _map_card(kin, track, info, trail, frame_size, size, events, game, now, popu
     pct = info["progress_pct"] if info is not None and kin.pos_px is not None else None
     chip(f"Progress {pct:.0f}%" if pct is not None else "Progress --", x, 14 * u)
     imu = kin.imu if kin.sensor_ok else None
-    if imu is not None and events is not None and events.offset_warning:
+    if status is not None:
+        sens = status
+    elif imu is not None and events is not None and events.offset_warning:
         sens = "sensor offset - re-zeroing"
     elif imu is not None:
         sens = f"sensor {imu.rate:.0f}/s"
@@ -410,18 +416,39 @@ def _button_style(g_state):
     return (112, 236, 72), (58, 190, 30), "START", (22, 32, 18)
 
 
-def _chrome(W, H, vmax, g_state):
-    """Everything that does not change frame to frame (cached per size / gauge scale / button):
-    background, header, cards, captions, empty bars, gauge dial, the START / STOP button.
-    Returns (image, x where the header pills must end)."""
-    btn = _button_style(g_state)
-    key = (W, H, vmax, btn[2])
-    if key in _chrome_cache:
-        return _chrome_cache[key]
-    img = np.full((H, W, 3), BG, np.uint8)
-    g = _Grid(img)
-    u = g.u
-    # header
+def _pill(g, text, xr, col, dot=None):
+    """Right-aligned outlined header pill ending at grid x `xr`; returns its left edge."""
+    x0 = xr - (g.tw(text, 0.55, 2) + 34 + (16 if dot else 0))
+    g.rrect(x0, 25, xr, 61, 18, (60, 34, 20) if col != RED else (50, 30, 70), edge=col, th=max(1, int(2 * g.u)))
+    tx = x0 + 17
+    if dot:
+        cv2.circle(g.img, g.P(tx + 4, 43), max(2, int(4 * g.u)), dot, -1, AA)
+        tx += 16
+    g.T(text, tx, 51, 0.55, TEXT if col != DIM else LABEL, 2)
+    return x0
+
+
+def follow_switch(g, xr, on):
+    """FOLLOW LINE toggle in the header, ending at grid x `xr`: caption + sliding switch (green = on).
+    Sets dashboard.FOLLOW_BTN (window px) so monitor.py's click works; returns its left edge."""
+    text = "FOLLOW LINE"
+    tw, sw, sh = g.tw(text, 0.5, 2), 46, 24
+    x0 = xr - (tw + sw + 46)
+    edge = GREEN if on else DIM
+    g.rrect(x0, 25, xr, 61, 18, (60, 34, 20), edge=edge, th=max(1, int(2 * g.u)))
+    g.T(text, x0 + 17, 50, 0.5, TEXT if on else LABEL, 2)
+    tx0, ty0 = xr - 14 - sw, 43 - sh / 2
+    g.rrect(tx0, ty0, tx0 + sw, ty0 + sh, sh / 2, GREEN if on else (88, 66, 50))
+    kx = tx0 + (sw - sh / 2 - 1 if on else sh / 2 + 1)
+    cv2.circle(g.img, g.P(kx, 43), max(3, int((sh / 2 - 3) * g.u)), (255, 255, 255) if on else LABEL, -1, AA)
+    D.FOLLOW_BTN = (int(g.X(x0)), int(g.Y(25)), int(g.X(xr) - g.X(x0)), int(g.Y(61) - g.Y(25)))
+    return x0
+
+
+def _header(img, g, title, subtitle):
+    """Header band: gradient, chequered flag, title, subtitle, Locator logo. Returns the grid x where the
+    header pills must end (left of the logo)."""
+    W, H, u = img.shape[1], img.shape[0], g.u
     hy = int(g.Y(88))
     k = np.linspace(0, 1, max(1, hy), dtype=np.float32)[:, None, None]
     img[:hy] = (np.array(HEAD_TOP, np.float32) * (1 - k) + np.array(HEAD_BOT, np.float32) * k).astype(np.uint8)
@@ -434,8 +461,8 @@ def _chrome(W, H, vmax, g_state):
             if (i + j) % 2 == 0:
                 a, b = fx0 + 6 + i * cell, fy0 + 6 + j * cell
                 cv2.rectangle(img, g.P(a, b), g.P(a + cell, b + cell), (20, 20, 20), -1)
-    g.T(C.UI_TITLE, 95, 46, 1.45, TEXT, 4, font=FONT | cv2.FONT_ITALIC)
-    _rich(img, C.UI_SUBTITLE, (g.X(95), g.Y(72)), 0.52 * u, LABEL, max(1, int(u)))
+    g.T(title, 95, 46, 1.45, TEXT, 4, font=FONT | cv2.FONT_ITALIC)
+    _rich(img, subtitle, (g.X(95), g.Y(72)), 0.52 * u, LABEL, max(1, int(u)))
     lx1 = 1568
     src = D._load_logo()                               # Locator logo in white
     if src is not None:
@@ -449,6 +476,21 @@ def _chrome(W, H, vmax, g_state):
             lx1 = (x0 - g.ox) / u
     else:
         lx1 -= g.T("LOCATOR", lx1, 56, 1.1, TEXT, 3, "r")
+    return lx1
+
+
+def _chrome(W, H, vmax, g_state):
+    """Everything that does not change frame to frame (cached per size / gauge scale / button):
+    background, header, cards, captions, empty bars, gauge dial, the START / STOP button.
+    Returns (image, x where the header pills must end)."""
+    btn = _button_style(g_state)
+    key = (W, H, vmax, btn[2])
+    if key in _chrome_cache:
+        return _chrome_cache[key]
+    img = np.full((H, W, 3), BG, np.uint8)
+    g = _Grid(img)
+    u = g.u
+    lx1 = _header(img, g, C.UI_TITLE, C.UI_SUBTITLE)
     # cards and captions
     g.card(940, 107, 1574, 267)
     g.rrect(968, 249, 1545, 257, 4, INSET)
@@ -501,6 +543,26 @@ def _chrome(W, H, vmax, g_state):
     return img, lx1
 
 
+def paste_map(g, box, draw):
+    """Draw the map with draw((w, h)) -> image and paste it into grid box (x0, y0, x1, y1), corners rounded and
+    blended with the page. Returns the map's top-left window px (None = too small to draw)."""
+    px0, py0 = g.P(box[0], box[1])
+    px1, py1 = g.P(box[2], box[3])
+    mw, mh = px1 - px0, py1 - py0
+    if mw <= 20 or mh <= 20:
+        return None
+    m = draw((mw, mh))
+    r = max(1, min(int(14 * g.u), mw // 2, mh // 2))
+    mask = _rmask(mw, mh, r)
+    roi = g.img[py0:py1, px0:px1]
+    for ys, xs in ((slice(0, r), slice(0, r)), (slice(0, r), slice(mw - r, mw)), (slice(mh - r, mh), slice(0, r)),
+                   (slice(mh - r, mh), slice(mw - r, mw))):
+        a = mask[ys, xs, None]
+        m[ys, xs] = (m[ys, xs] * a + roi[ys, xs] * (1 - a)).astype(np.uint8)
+    roi[:] = m
+    return px0, py0
+
+
 def render_combined(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), size=None, events=None,
                     game=None, now=None, popup=None, download_pressed=False, toast=None):
     """Map + dashboard in one image of `size` (default DASHBOARD_SIZE). events: EventDetector (None = no event
@@ -518,37 +580,17 @@ def render_combined(kin, track=None, info=None, trail_px=(), frame_size=(1280, 7
     g = _Grid(img)
     u, T, P = g.u, g.T, g.P
 
-    # ---- header pills: game state, lap (= game number)
-    def pill(text, xr, col, dot=None):   # right-aligned outlined pill, returns its left edge
-        x0 = xr - (g.tw(text, 0.55, 2) + 34 + (16 if dot else 0))
-        g.rrect(x0, 25, xr, 61, 18, (60, 34, 20) if col != RED else (50, 30, 70), edge=col, th=max(1, int(2 * u)))
-        tx = x0 + 17
-        if dot:
-            cv2.circle(img, P(tx + 4, 43), max(2, int(4 * u)), dot, -1, AA)
-            tx += 16
-        T(text, tx, 51, 0.55, TEXT if col != DIM else LABEL, 2)
-        return x0
+    # ---- header pills: FOLLOW LINE switch (off), game state, lap (= game number)
     blink = int(now * 2) % 2 == 0
-    px = pill(f"LAP {n_game}", lx1 - 22, DIM)
+    px = _pill(g, f"LAP {n_game}", lx1 - 22, DIM)
     st = {G.READY: ("READY", DIM, None), G.ARMED: ("ARMED", BLUE, BLUE),
           G.RUNNING: ("LIVE", RED, RED if blink else (40, 40, 120)), G.OVERTIME: ("OVERTIME", RED, RED),
           G.FINISHED: ("FINISHED", GREEN, GREEN)}[g_state]
-    pill(st[0], px - 16, st[1], st[2])
+    follow_switch(g, _pill(g, st[0], px - 16, st[1], st[2]) - 16, False)
 
     # ---- map (rounded corners blended with the page)
-    px0, py0 = P(MAP_BOX[0], MAP_BOX[1])
-    px1, py1 = P(MAP_BOX[2], MAP_BOX[3])
-    mw, mh = px1 - px0, py1 - py0
-    if mw > 20 and mh > 20:
-        m = _map_card(kin, track, info, trail_px, frame_size, (mw, mh), events, game, now, popup, u)
-        r = max(1, min(int(14 * u), mw // 2, mh // 2))
-        mask = _rmask(mw, mh, r)
-        roi = img[py0:py1, px0:px1]
-        for ys, xs in ((slice(0, r), slice(0, r)), (slice(0, r), slice(mw - r, mw)), (slice(mh - r, mh), slice(0, r)),
-                       (slice(mh - r, mh), slice(mw - r, mw))):
-            a = mask[ys, xs, None]
-            m[ys, xs] = (m[ys, xs] * a + roi[ys, xs] * (1 - a)).astype(np.uint8)
-        roi[:] = m
+    paste_map(g, MAP_BOX, lambda size: _map_card(kin, track, info, trail_px, frame_size, size, events, game, now,
+                                                 popup, u))
 
     # ---- time remaining
     over = g_state == G.OVERTIME
