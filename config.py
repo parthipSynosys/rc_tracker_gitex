@@ -260,3 +260,17 @@ TRACK_COLOR = (255, 255, 255)
 START_COLOR = (0, 200, 0)
 FINISH_COLOR = (0, 0, 230)
 CORRIDOR_COLOR = (200, 150, 40)
+
+# ---------------------------------------------------------------- kiosk / backend (net/, see README "Kiosk / backend")
+# A tablet kiosk registers the player (name + phone, 3 chances); the backend sends start_session to this PC, which
+# shows a countdown and then presses the normal START GAME. Every kiosk game's score is posted back as computed here.
+BACKEND_ENABLED = True      # False = exactly the old behaviour: no thread, no network
+BACKEND_URL = "http://127.0.0.1:8000"
+DEVICE_ID = "track-1"
+DEVICE_KEY_ENV = "TRACKER_DEVICE_KEY"   # NAME of the environment variable holding the key (never the key itself)
+COUNTDOWN_S = 6             # countdown before the game starts (the command's countdown_s wins if it sends one)
+GO_SHOW_S = 0.8             # "GO!" stays on screen this long after the countdown
+SUMMARY_SHOW_S = 20.0       # results popup (backend player_summary: all attempts + best) stays this long
+STATUS_ACTIVE_S = 0.5       # status heartbeat during the countdown / a game (s)
+STATUS_IDLE_S = 2.0         # status heartbeat otherwise (s)
+OUTBOX_FILE = _os.path.join(_ROOT, "logs", "outbox.jsonl")   # results waiting to be sent (survives a restart)

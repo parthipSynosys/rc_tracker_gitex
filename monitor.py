@@ -5,6 +5,13 @@ FINISH, see fusion/finish.py) | r = reset stats
 | d = save this game's events + score as CSV (EVENT_EXPORT_DIR, default Downloads)
 | f = full screen <-> windows | v = switch view in full screen (camera -> dashboard -> map -> data)
 | m = map view in full screen | l = FOLLOW LINE on / off (also the switch in the header) | q / Esc = quit.
+Kiosk (config BACKEND_ENABLED, net/): the backend's start_session shows a COUNTDOWN_S countdown, then presses the
+normal START GAME (toggle_game); the game's result is posted when it ends. g / space during the countdown cancels it.
+g / space / START with nobody playing asks the backend to start the waiting player's next attempt (it then arrives as a
+start_session); if the backend queues no one (or does not answer in START_REPLY_TIMEOUT_S) a local test game starts.
+Results popup (every attempt's score details and the best): opened by the tracker itself when a player's last attempt
+(attempt == max_attempts) ends, or by the backend's player_summary (e.g. Done pressed early). It shows for
+SUMMARY_SHOW_S, until the next start_session, or until g / space / START (which then goes on).
 FOLLOW LINE (combined screen): demo while no customer drives - the car follows the line on its own, the screen shows
 the map, a vehicle card and three checkpoints (ui/follow.py); each one reached pops a bubble + toast. No game then.
 Windows mode: config COMBINED_VIEW = one window with map + dashboard (ui/combined.py; also the full-screen
@@ -15,6 +22,7 @@ Motion sensor (ESP32 + MPU-6050, see README): position and speed come from the c
 accelerating / braking / turning come from the sensor only (config MOTION_SOURCE).
 """
 import csv
+import math
 import os
 import sys
 import time
@@ -23,12 +31,13 @@ from datetime import datetime
 
 # modules live in subfolders; make them importable when running `python monitor.py`
 _ROOT = os.path.dirname(os.path.abspath(__file__))
-for _sub in ("", "aruco", "fusion", "maps", "ui", "sensor"):
+for _sub in ("", "aruco", "fusion", "maps", "ui", "sensor", "net"):
     sys.path.insert(0, os.path.join(_ROOT, _sub))
 
 import cv2
 import numpy as np
 
+import backend_client
 import combined
 import config as C
 import dashboard
@@ -41,6 +50,7 @@ from game import BY_BUTTON, BY_FINISH, GameTimer
 from imu_reader import ImuReader, stamp
 from imu_state import ImuState
 from kinematics import Kinematics, IMU, STRAIGHT, marker_facing
+from payload import result_payload, status_payload
 from track import Track, draw_track, game_points
 from tracker import MarkerTracker, draw_detection
 
@@ -52,6 +62,39 @@ IMU_CSV_HEADER = ["time_s", "device_time_s", "ax_ms2", "ay_ms2", "az_ms2", "gx_d
 CAM_WIN, DASH_WIN, MAP_WIN, FULL_WIN, DATA_WIN = "Camera", "Dashboard", "Map", "Tracker", "Data"
 COMBO_WIN = "Driver Behaviour Test"   # COMBINED_VIEW: map + dashboard in one window
 VIEWS = ("camera", "dashboard", "map", "data")
+START_REPLY_TIMEOUT_S = 3.0    # kiosk START: no reply from the backend by then -> local test game
+START_SESSION_WAIT_S = 10.0    # kiosk START queued: stop waiting for its start_session after this (no local game)
+
+
+def summary_from_command(cmd):
+    """player_summary command -> dict for the results popup (UI only: the scores are shown exactly as sent).
+    Rows without an int attempt are skipped; best = the backend's best_attempt if it is one of the rows, else the
+    highest score (ties -> earliest attempt; no scores -> None)."""
+    def num(v):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+    def whole(v):
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+    rows = {}
+    attempts = cmd.get("attempts")
+    for a in attempts if isinstance(attempts, list) else []:
+        n = whole(a.get("attempt")) if isinstance(a, dict) else None
+        if n is None or n in rows:
+            continue
+        cats = a.get("categories")
+        rows[n] = dict(attempt=n, score=num(a.get("score")), available=num(a.get("available")),
+                       clock=str(a.get("clock") or ""), end_reason=str(a.get("end_reason") or ""),
+                       categories=[dict(name=str(c.get("name") or c.get("key") or ""), kept=num(c.get("kept")),
+                                        available=num(c.get("available")), detail=str(c.get("detail") or ""))
+                                   for c in (cats if isinstance(cats, list) else []) if isinstance(c, dict)])
+    best = whole(cmd.get("best_attempt"))
+    if best not in rows:
+        scored = [r for r in rows.values() if r["score"] is not None]
+        best = max(scored, key=lambda r: (r["score"], -r["attempt"]))["attempt"] if scored else None
+    mx = whole(cmd.get("max_attempts"))
+    return dict(player_name=str(cmd.get("player_name") or "").strip(), max_attempts=mx if mx and mx > 0 else None,
+                reason=str(cmd.get("reason") or ""), attempts=[rows[k] for k in sorted(rows)], best=best)
 
 
 class Monitor:
@@ -92,6 +135,18 @@ class Monitor:
         self._imu_csv_file = self._imu_csv = None
         self._last_turn = STRAIGHT
         self._t_start = 0.0            # perf_counter() at start, for the sensor log times
+        # kiosk / backend (config BACKEND_ENABLED): UI + reporting only, the game itself is unchanged
+        self.backend = None            # net/backend_client.BackendClient while run() runs (None = disabled)
+        self.session = None            # start_session command being played (accepted, result not sent yet)
+        self.countdown_until = None    # perf_counter() when the countdown reaches 0 and START GAME is pressed
+        self._go_until = 0.0           # "GO!" shown until then
+        self._status_due = 0.0         # next status heartbeat
+        self._last_player = None       # name on the FINISH! card of the last kiosk game
+        self._start_pending = None     # perf_counter() of a START sent to the backend (None = none waiting)
+        self._start_queued = False     # the backend queued that START: wait for its start_session
+        self._summary = None           # (player_summary dict, perf_counter() until): results popup
+        self._attempts = None          # {"player": name, "rows": [...]}: this kiosk player's results so far
+        self._camera_ok = False        # the latest camera read returned a frame
 
     # ------------------------------------------------------------ window helpers
     def reset(self):
@@ -176,6 +231,235 @@ class Monitor:
                               for c in sc.categories)
             print(f"[{stamp()}] GAME #{g.number} ended (button) at {g.clock(now)} ({g.elapsed(now):.1f} s) - "
                   f"score {total}/{sc.available} ({parts})")
+        Monitor._report_result(self, now)   # kiosk: post this result (via the class so test doubles work too)
+
+    # ------------------------------------------------------------ kiosk / backend (UI + reporting only)
+    def _report_result(self, now):
+        """End of a game: a kiosk game (session) posts its result exactly as computed above, then the session is
+        over. Local games (key g, no session) are not reported."""
+        s = getattr(self, "session", None)
+        self._last_player = s.get("player_name") if s else None
+        if not s:
+            return
+        self.session = None
+        b = getattr(self, "backend", None)
+        if b is not None:
+            p = result_payload(C.DEVICE_ID, s["session_id"], self.game, self.events, self.finish.distance, now)
+            b.post_result(p)
+            Monitor._record_attempt(self, s, p, now)
+
+    def _record_attempt(self, s, p, now):
+        """Results popup on the tracker (UI only): keep this player's attempts (the result just posted, unchanged)
+        and open the popup when their last attempt (attempt == max_attempts) has ended. A new player, or an attempt
+        number that is not higher than the last one, starts a new list."""
+        try:
+            name, att, mx = s.get("player_name") or "", s.get("attempt"), s.get("max_attempts")
+            rec = getattr(self, "_attempts", None)
+            if (rec is None or rec["player"] != name or not isinstance(att, int)
+                    or any(isinstance(r["attempt"], int) and r["attempt"] >= att for r in rec["rows"])):
+                rec = self._attempts = dict(player=name, rows=[])
+            sc = p.get("score") or {}
+            rec["rows"].append(dict(attempt=att, score=sc.get("total"), available=sc.get("available"),
+                                    clock=p.get("clock"), end_reason=p.get("end_reason"),
+                                    categories=sc.get("categories") or []))
+            if isinstance(att, int) and isinstance(mx, int) and att >= mx:
+                sm = summary_from_command(dict(type="player_summary", player_name=name, max_attempts=mx,
+                                               reason="all_attempts", attempts=rec["rows"]))
+                self._summary, self._attempts = (sm, now + C.SUMMARY_SHOW_S), None
+                Monitor._print_summary(sm)
+        except Exception as e:   # the popup is only UI: never break the game loop
+            print(f"[{stamp()}] KIOSK results popup skipped ({type(e).__name__}: {e}).")
+
+    def _start_backend(self, transport=None):
+        """BACKEND_ENABLED: start the client threads; else None (no thread, no network)."""
+        if not C.BACKEND_ENABLED:
+            return None
+        if not os.environ.get(C.DEVICE_KEY_ENV, "").strip():
+            print(f"WARNING: {C.DEVICE_KEY_ENV} is not set - backend disabled (set the environment variable to the "
+                  "device key from the kiosk backend, then restart).")
+            return None
+        b = backend_client.from_config(C, transport)
+        b.start()
+        print(f"Kiosk backend: {C.BACKEND_URL} as {C.DEVICE_ID}.")
+        return b
+
+    def _tick_backend(self, now=None):
+        """Once per loop (main thread): handle commands, run the countdown, send the status heartbeat."""
+        b = self.backend
+        if b is None:
+            return
+        now = time.perf_counter() if now is None else now
+        while True:
+            cmd = b.get_command()
+            if cmd is None:
+                break
+            self._on_command(cmd, now)
+        if getattr(self, "_summary", None) is not None and now >= self._summary[1]:
+            self._summary = None         # results popup timed out
+        self._tick_start_request(now)
+        g = self.game
+        if self.countdown_until is not None:
+            if self.follow:
+                self._cancel_countdown("FOLLOW LINE switched on")
+            elif now >= self.countdown_until:
+                self.countdown_until = None
+                self._go_until = now + C.GO_SHOW_S
+                self.toggle_game()       # the existing START GAME: the only way a kiosk game starts
+        elif self.session is not None and not (g.armed or g.active(now)):
+            # armed game cancelled before the car left START: no game was played, nothing to report
+            print(f"[{stamp()}] KIOSK session {self.session['session_id'][:8]} cancelled before the start.")
+            self.session = None
+        if now >= self._status_due:
+            busy = self.countdown_until is not None or g.armed or g.active(now)
+            self._status_due = now + (C.STATUS_ACTIVE_S if busy else C.STATUS_IDLE_S)
+            left = None if self.countdown_until is None else max(1, math.ceil(self.countdown_until - now))
+            b.send_status(status_payload(C.DEVICE_ID, self.session["session_id"] if self.session else None, g,
+                                         self.events, now, left, self._imu_connected, self._camera_ok))
+
+    def _on_command(self, cmd, now):
+        b = self.backend
+        if isinstance(cmd, dict) and cmd.get("type") == "player_summary":
+            self._on_summary(cmd, now)
+            return
+        if not isinstance(cmd, dict) or cmd.get("type") != "start_session":
+            print(f"[{stamp()}] KIOSK: ignored unknown command {cmd.get('type') if isinstance(cmd, dict) else cmd!r}")
+            return
+        sid = cmd.get("session_id")
+        if not isinstance(sid, str) or not sid:
+            print(f"[{stamp()}] KIOSK: ignored start_session without a session_id")
+            return
+        if self.session is not None and self.session["session_id"] == sid:
+            b.ack(sid, True)             # the same command again (our first ack was lost): still accepted
+            return
+        g = self.game
+        if g.active(now) or g.armed or self.countdown_until is not None or self.session is not None:
+            b.ack(sid, False, "busy")
+            print(f"[{stamp()}] KIOSK session {sid[:8]} refused - busy")
+            return
+        if self.follow:
+            self.toggle_follow()         # back to the driver test
+        cd = cmd.get("countdown_s")
+        cd = float(cd) if isinstance(cd, (int, float)) and 0 < cd <= 60 else float(C.COUNTDOWN_S)
+        name = str(cmd.get("player_name") or "").strip()
+        att, mx = cmd.get("attempt"), cmd.get("max_attempts")
+        self.session = dict(session_id=sid, player_name=name, attempt=att if isinstance(att, int) else None,
+                            max_attempts=mx if isinstance(mx, int) else None)
+        self.countdown_until = now + cd
+        self._summary = None             # the next attempt starts: close the results popup
+        self._status_due = now           # tell the backend about the countdown at once
+        b.ack(sid, True)
+        print(f"[{stamp()}] KIOSK session {sid[:8]}: {name or 'driver'} attempt {att}/{mx} - countdown {cd:g} s")
+
+    def _on_summary(self, cmd, now):
+        """player_summary: show the results popup (UI only, no ack). Ignored while a game or countdown runs."""
+        g = self.game
+        name = str(cmd.get("player_name") or "").strip() or "driver"
+        if g.active(now) or g.armed or self.countdown_until is not None:
+            print(f"[{stamp()}] KIOSK summary ignored - busy ({name}).")
+            return
+        s = summary_from_command(cmd)
+        self._summary = (s, now + C.SUMMARY_SHOW_S)
+        Monitor._print_summary(s)
+
+    @staticmethod
+    def _print_summary(s):
+        n = len(s["attempts"])
+        best = next((r for r in s["attempts"] if r["attempt"] == s["best"]), None)
+        if best is None:
+            tail = "no best score"
+        else:
+            sc = "--" if best["score"] is None else f"{best['score']:g}"
+            tail = f"best #{best['attempt']} ({sc}" + (f"/{best['available']:g})" if best["available"] else ")")
+        print(f"[{stamp()}] KIOSK summary: {s['player_name'] or 'driver'} - {n} attempt{'s' if n != 1 else ''}, "
+              f"{tail}")
+
+    def _tick_start_request(self, now):
+        """Kiosk START sent to the backend: queued -> wait for the start_session (normal countdown -> toggle_game);
+        not queued / offline / no reply in START_REPLY_TIMEOUT_S -> the existing toggle_game (local, not reported)."""
+        reply = self.backend.get_start_reply()
+        pending = getattr(self, "_start_pending", None)
+        if pending is None:
+            if reply is not None:
+                print(f"[{stamp()}] START: late backend reply ignored ({self._start_reason(reply)}).")
+            return
+        if self.session is not None:     # the start_session arrived: its countdown takes over
+            self._start_pending, self._start_queued = None, False
+            return
+        if reply is not None and not self._start_queued:
+            if reply.get("queued") is True:
+                self._start_queued = True
+                sid = str(reply.get("session_id") or "?")[:8]
+                print(f"[{stamp()}] START: the backend queued session {sid} - waiting for its start_session.")
+                return
+            self._start_local(f"backend: {self._start_reason(reply)}")
+        elif self._start_queued:
+            if now - pending >= START_SESSION_WAIT_S:
+                self._start_pending, self._start_queued = None, False
+                print(f"[{stamp()}] START: the queued session did not arrive within {START_SESSION_WAIT_S:g} s - "
+                      "press START again.")
+        elif now - pending >= START_REPLY_TIMEOUT_S:
+            self._start_local(f"no reply from the backend within {START_REPLY_TIMEOUT_S:g} s")
+
+    @staticmethod
+    def _start_reason(reply):
+        if not isinstance(reply, dict):
+            return repr(reply)
+        return "queued" if reply.get("queued") is True else str(reply.get("reason") or "not queued")
+
+    def _start_local(self, why):
+        """Kiosk START not taken by the backend: the existing START GAME, a local test game (not reported)."""
+        self._start_pending, self._start_queued = None, False
+        if self.follow:                  # FOLLOW LINE switched on meanwhile: no game there
+            print(f"[{stamp()}] START: {why} - no game (FOLLOW LINE is on).")
+            return
+        print(f"[{stamp()}] START: {why} - local test game (not reported).")
+        self.toggle_game()
+
+    def _cancel_countdown(self, why="g pressed"):
+        """Countdown stopped before START GAME (UI only): no game, so no result; the session is dropped."""
+        sid = self.session["session_id"][:8] if self.session else "?"
+        self.countdown_until, self.session, self._go_until = None, None, 0.0
+        print(f"[{stamp()}] KIOSK session {sid} countdown cancelled ({why}).")
+
+    def _game_key(self, now=None, why="g pressed"):
+        """Key g / space / START button. A game running / armed: the normal END / cancel (toggle_game). A kiosk
+        countdown: cancel it. Backend on and nobody playing: ask the backend for the waiting player (a second press
+        while that is pending does nothing). Else the normal START GAME."""
+        now = time.perf_counter() if now is None else now
+        if getattr(self, "_summary", None) is not None:
+            self._summary = None         # close the results popup, then the press goes on as usual
+            print(f"[{stamp()}] KIOSK results popup closed.")
+        g = getattr(self, "game", None)  # getattr: test doubles may have only toggle_game
+        if g is not None and (g.active(now) or g.armed):
+            self.toggle_game()
+        elif getattr(self, "countdown_until", None) is not None:
+            self._cancel_countdown(why)
+        elif getattr(self, "_start_pending", None) is not None:
+            return
+        elif getattr(self, "backend", None) is not None and getattr(self, "session", None) is None:
+            self.backend.request_start()
+            self._start_pending, self._start_queued = now, False
+            print(f"[{stamp()}] START -> asking the kiosk backend for the waiting player")
+        else:
+            self.toggle_game()
+
+    def _kiosk_ui(self, now):
+        """Keyword args for combined.render_combined / draw_countdown (empty when the backend is disabled)."""
+        b = getattr(self, "backend", None)
+        if b is None:
+            return {}
+        s, g = self.session, self.game
+        cd = None if self.countdown_until is None else max(0.0, self.countdown_until - now)
+        starting = getattr(self, "_start_pending", None) is not None
+        sm = getattr(self, "_summary", None)
+        summary = sm[0] if sm is not None and now < sm[1] else None
+        return dict(countdown=cd, go=cd is None and now < self._go_until,
+                    driver=s["player_name"] or "DRIVER" if s else None,
+                    attempt=(s["attempt"], s["max_attempts"]) if s else None,
+                    server=bool(b.connected),
+                    register_hint=s is None and cd is None and not starting and summary is None
+                    and not (g.armed or g.active(now)),
+                    starting=starting, summary=summary)
 
     def _check_finish(self, info, now=None):
         """Per camera frame while armed / running: leaving START (auto start) and reaching FINISH (marker seen)."""
@@ -215,6 +499,14 @@ class Monitor:
     def _on_mouse(self, event, x, y, flags, param):
         if event != cv2.EVENT_LBUTTONDOWN:
             return
+        if getattr(self, "_summary", None) is not None:   # kiosk results popup on top: only its CLOSE reacts
+            s, ox, oy = self._disp
+            px, py = (x - ox) / s, (y - oy) / s
+            bx, by, bw, bh = combined.SUMMARY_CLOSE_BTN
+            if bw and bx <= px <= bx + bw and by <= py <= by + bh:
+                self._summary = None
+                print(f"[{stamp()}] KIOSK results popup closed.")
+            return
         if self.fullscreen and self.view not in ("dashboard", "data"):
             return  # the reset button only exists on the dashboard / data view
         s, ox, oy = self._disp
@@ -228,7 +520,7 @@ class Monitor:
             return
         bx, by, bw, bh = dashboard.GAME_BTN
         if bw and bx <= px <= bx + bw and by <= py <= by + bh:
-            self.toggle_game()
+            Monitor._game_key(self, why="START / STOP clicked")   # same as key g (via the class: test doubles)
         bx, by, bw, bh = dashboard.DOWNLOAD_BTN   # (0, 0, 0, 0) = disabled / not on screen
         if bw and bx <= px <= bx + bw and by <= py <= by + bh:
             self.export_events()
@@ -322,7 +614,18 @@ class Monitor:
         dl = now < self._dl_flash_until
         toast = self._toast[:2] if self._toast and now < self._toast[2] else None
         popup = self._popup[0] if self._popup and now < self._popup[1] else None   # FINISH! card on the map
+        if popup is not None and getattr(self, "_last_player", None):
+            popup = dict(popup, player=self._last_player)                          # kiosk: driver's name on it
+        ko = self._kiosk_ui(now) if getattr(self, "backend", None) is not None else {}
+
+        def cd(img):   # kiosk results popup / countdown / GO! on the screens other than the combined one
+            if ko.get("summary") is not None and ko.get("countdown") is None and not ko.get("go"):
+                return combined.draw_summary(img, ko["summary"])
+            if ko.get("countdown") is None and not ko.get("go"):
+                return img
+            return combined.draw_countdown(img, ko["countdown"], ko["go"], ko["driver"], ko["attempt"])
         dashboard.FOLLOW_BTN = (0, 0, 0, 0)      # only the screens that draw the switch make it clickable
+        combined.SUMMARY_CLOSE_BTN = (0, 0, 0, 0)  # set again by the results popup when it is drawn
         dash = lambda win: dashboard.render(self.kin, self.track, info, self.trail, self.frame_size, pressed,
                                             self._win_size(win), popup)
 
@@ -331,7 +634,8 @@ class Monitor:
                 return follow.render_follow(self.kin, self.track, info, self.frame_size, self._win_size(win),
                                             self.followline, now, self._fl_event)
             return combined.render_combined(self.kin, self.track, info, self.trail, self.frame_size,
-                                            self._win_size(win), self.events, self.game, now, popup, dl, toast)
+                                            self._win_size(win), self.events, self.game, now, popup, dl, toast,
+                                            **ko)
         if self.fullscreen:
             if self.view == "camera":
                 cv2.putText(frame, "v: next view   f: windows   r: reset   q: quit", (10, frame.shape[0] - 12),
@@ -347,15 +651,17 @@ class Monitor:
             else:
                 out = dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
                                            self._win_size(FULL_WIN), popup)
+            if not (self.view == "dashboard" and C.COMBINED_VIEW and not self.follow):
+                out = cd(out)
             cv2.imshow(FULL_WIN, out)
         elif C.COMBINED_VIEW:
             cv2.imshow(CAM_WIN, self._fit(CAM_WIN, frame)[0])
-            cv2.imshow(COMBO_WIN, both(COMBO_WIN))
+            cv2.imshow(COMBO_WIN, cd(both(COMBO_WIN)) if self.follow else both(COMBO_WIN))   # kiosk overlays
             self._disp = (1.0, 0, 0)
         elif C.SEPARATE_DATA_WINDOW:
             cv2.imshow(CAM_WIN, self._fit(CAM_WIN, frame)[0])
-            cv2.imshow(MAP_WIN, dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
-                                                     self._win_size(MAP_WIN), popup))
+            cv2.imshow(MAP_WIN, cd(dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
+                                                        self._win_size(MAP_WIN), popup)))
             cv2.imshow(DATA_WIN, dashboard.render_data(self.kin, info, pressed,
                                                        self._win_size(DATA_WIN, (100, 100), (540, 621)),
                                                        self.events, dl, toast, self.game, now))
@@ -363,7 +669,7 @@ class Monitor:
         else:
             cv2.imshow(CAM_WIN, self._fit(CAM_WIN, frame)[0])
             if C.SHOW_DASHBOARD:
-                cv2.imshow(DASH_WIN, dash(DASH_WIN))
+                cv2.imshow(DASH_WIN, cd(dash(DASH_WIN)))
                 self._disp = (1.0, 0, 0)
             if self.show_map:
                 cv2.imshow(MAP_WIN, dashboard.render_map(self.kin, self.track, info, self.trail, self.frame_size,
@@ -557,8 +863,11 @@ class Monitor:
         t_start = self._t_start = time.perf_counter()
         self._setup_windows()
         try:
+            self.backend = self._start_backend()
             while True:
                 frame = self.tracker.read()
+                self._camera_ok = frame is not None
+                self._tick_backend()     # kiosk: commands, countdown -> START GAME, status (no-op when disabled)
                 if frame is None:
                     if cv2.waitKey(10) & 0xFF in (ord("q"), 27):
                         break
@@ -574,7 +883,7 @@ class Monitor:
                 elif k == ord("d"):
                     self.export_events()
                 elif k in (ord("g"), ord(" ")) and not self.follow:   # START / STOP (no game in FOLLOW LINE)
-                    self.toggle_game()
+                    self._game_key()
                 elif k == ord("l"):
                     self.toggle_follow()
                 elif k == ord("f"):
@@ -594,6 +903,8 @@ class Monitor:
             pass
         finally:   # also on Ctrl+C, window close and errors: every log is closed cleanly
             try:
+                if self.backend is not None:
+                    self.backend.stop()
                 self.tracker.release()
                 if self.imu_reader is not None:
                     self.imu_reader.stop()

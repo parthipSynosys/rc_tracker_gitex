@@ -109,8 +109,38 @@ kept across reconnects.
 | track_editor | left click add - right click / `u` undo - `c` clear - `l` loop on/off - `a` add marker position - `s` then click = game START - `f` then click = game FINISH (may be the START spot) - `w` save - `q` quit |
 | monitor | `g` START GAME / END GAME on the data view (30 s timer, score out of 100; or click the button; the game also ends by itself when the car reaches FINISH after leaving START and driving `GAME_MIN_DISTANCE_CM`, or `GAME_MIN_PROGRESS_PCT` of a loop; with `GAME_AUTO_START` the timer starts when the car leaves START) - `r` reset stats (or click RESET STATS) - `d` save every event since the reset as CSV to Downloads (or click DOWNLOAD CSV on the data view's EVENT LOG; folder: `EVENT_EXPORT_DIR`) - `f` full screen <-> windows (starts in windows: **Map**, **Data** and **Camera** each in their own window, drag them anywhere, e.g. the map onto a second screen) - `v` / Tab next view in full screen (camera, dashboard, map, data) - `m` map view in full screen - `q` / Esc quit |
 
+## Kiosk / backend
+A tablet kiosk (separate web app: kiosk + FastAPI backend + admin panel) registers each player (name + phone,
+3 chances; the backend enforces the 3 chances and stores every score). This PC only makes outbound calls.
+The game itself is unchanged: the kiosk adds a countdown in front of the normal START GAME and reports the score
+exactly as the data view computes it.
+
+1. In `config.py` set `BACKEND_ENABLED = True`, `BACKEND_URL` and `DEVICE_ID` (default `track-1`).
+2. Put the device key in the environment variable named by `DEVICE_KEY_ENV` (never in a file), e.g.
+   PowerShell `$env:TRACKER_DEVICE_KEY = "..."`, then `python monitor.py`.
+
+Flow: the backend sends `start_session` (long poll `GET /api/device/commands`) -> the PC acks (`POST /api/device/ack`,
+`accepted: false, reason: "busy"` while a game is armed / running, a countdown runs or a session is open; FOLLOW LINE
+is switched off) -> a `COUNTDOWN_S` countdown with the player's name and attempt -> "GO!" and the existing
+`toggle_game()` -> when the game ends (FINISH or button) its result goes to `POST /api/device/results`.
+A status heartbeat (`POST /api/device/status`) goes out every `STATUS_ACTIVE_S` during a countdown / game, every
+`STATUS_IDLE_S` otherwise.
+- `g` / space (or the START button) during the countdown only cancels the countdown: no game, no result; the
+  status then shows `session_id: null`. During a game `g` works as always (END GAME, reported with `end_reason: button`).
+- Games started locally with `g` (no kiosk session) are not reported.
+- Results are written to `OUTBOX_FILE` (`logs/outbox.jsonl`) first and resent (backoff 1..30 s) until the backend
+  answers 2xx, also after a restart; the backend is idempotent on `session_id` (`{"duplicate": true}`).
+- `distance_cm` is the distance driven in that game (from START), not the odometer since the program started.
+- Header: `DRIVER <name> . 2/3` chip during a session and a dot next to the logo (green connected, orange offline).
+  Idle shows "Register at the kiosk to drive"; the FINISH! card shows the name.
+- `BACKEND_ENABLED = False` (default): no thread, no network, everything as before.
+
+Try it without the web app: `python tools/fake_backend.py`, type `start Aisha 2 3`, watch the PC count down; `results`
+lists what was received. Tests: `python tests/test_kiosk.py` (fake transport, no network).
+
 ## Other
 - All settings (thresholds, windows, off-track distance, colours) are in `config.py`.
 - `python tests/test_kinematics.py` and `python tests/test_imu.py` run the simulated tests (no camera or sensor needed).
+- `python ui/combined.py` renders `combined_preview.png` and `combined_preview_countdown.png` (kiosk countdown).
 - `python dashboard.py` renders `dashboard_preview.png` and `map_preview.png` from fake data.
 - Only one program can use the webcam at a time: close the monitor before the editor.

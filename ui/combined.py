@@ -6,10 +6,16 @@ score, event log and the START / STOP button. Drawn on a 1600 x 900 grid scaled 
 Pure function of the state (render_combined), like dashboard.render(); it sets dashboard.GAME_BTN /
 DOWNLOAD_BTN (window px) so monitor.py's clicks work unchanged. RESET is key r only here.
 
-    python ui/combined.py        writes combined_preview.png from fake data (no camera / sensor)
+Kiosk (config BACKEND_ENABLED): render_combined's countdown / go / driver / attempt / server / register_hint /
+starting / summary keywords draw the countdown overlay, the DRIVER chip, the server dot, the idle "register" banner,
+the "Starting next attempt..." chip (START sent to the backend, waiting for the player's session) and the results
+popup (every attempt's score details + the best, draw_summary).
+
+    python ui/combined.py        writes combined_preview.png (+ combined_preview_countdown.png) from fake data
 """
 import math
 import time
+import unicodedata
 from collections import deque
 from functools import lru_cache
 
@@ -295,7 +301,9 @@ def _map_card(kin, track, info, trail, frame_size, size, events, game, now, popu
     _ = chip(f"{cam} . {sens}", w - 14 * u, h - 48 * u, "r", TEXT if kin.pos_px is not None else (90, 150, 255), 0.45)
 
     if popup:   # FINISH! card over the map
-        parts = [("FINISH!", 1.0, GREEN, 3), ("   Time ", 0.7, LABEL, 2),
+        who = display_name(popup.get("player"))
+        parts = [("FINISH!", 1.0, GREEN, 3)] + ([("   " + who, 0.8, TEXT, 2)] if who else []) + [
+                 ("   Time ", 0.7, LABEL, 2),
                  (popup["time"], 0.8, RED if popup["over"] else TEXT, 3), ("   Score ", 0.7, LABEL, 2),
                  (f"{popup['score']} / {popup['available']}", 0.8, BLUE, 3)]
         sizes = [cv2.getTextSize(t, FONT, s * u, max(1, int(th * u)))[0][0] for t, s, _, th in parts]
@@ -563,11 +571,210 @@ def paste_map(g, box, draw):
     return px0, py0
 
 
+# ------------------------------------------------------------------ kiosk overlays (UI only)
+def display_name(name, maxlen=22):
+    """Player name for the Hershey font (ASCII only): accents dropped, other letters -> '', cut to maxlen."""
+    if not name:
+        return ""
+    t = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode("ascii")
+    t = " ".join(t.split())
+    return t if len(t) <= maxlen else t[:maxlen - 1].rstrip() + "."
+
+
+def _theme(key, fallback):
+    return C.THEME.get(key, fallback) if isinstance(getattr(C, "THEME", None), dict) else fallback
+
+
+def draw_countdown(img, countdown=None, go=False, driver=None, attempt=None):
+    """Kiosk countdown over any screen image (in place, also returned): dimmed screen, 'GET READY, <NAME>',
+    a huge number (countdown s left, rounded up, popping in each second) with a ring for the second, and
+    'ATTEMPT 2 OF 3'; go=True shows 'GO!' instead. Colours from C.THEME."""
+    if countdown is None and not go:
+        return img
+    g = _Grid(img)
+    u = g.u
+    img[:] = (img.astype(np.float32) * 0.28).astype(np.uint8)
+    white, accent = _theme("card", (255, 255, 255)), _theme("accent", BLUE)
+    label, ok, warn = _theme("label", LABEL), _theme("ok", GREEN), _theme("warn", AMBER)
+    cx, cy = GW / 2, GH / 2 + 10
+    name = display_name(driver, 28).upper() or "DRIVER"
+    g.T("GET READY,", cx, 150, 1.0, label, 2, "c")
+    g.T(name, cx, 222, 1.9, white, 5, "c")
+    if go:
+        g.T("GO!", cx, cy + 105, 8.5, ok, 26, "c")
+    else:
+        n = max(1, int(math.ceil(countdown - 1e-9)))
+        frac = countdown - (n - 1)                       # 1 -> 0 during this second
+        t = 1.0 - frac                                   # 0 -> 1
+        pop = 1.0 + 0.45 * max(0.0, 1.0 - t / 0.18) ** 2  # big at the start of the second, then settles
+        col = warn if n <= 3 else white
+        R = 180
+        cv2.circle(img, g.P(cx, cy), int(R * u), (70, 60, 55), max(2, int(10 * u)), AA)
+        cv2.ellipse(img, g.P(cx, cy), (int(R * u), int(R * u)), -90, 0, 360 * frac, accent, max(2, int(10 * u)), AA)
+        s = 9.0 * pop
+        h = cv2.getTextSize(str(n), FONT, s * u, g.th(26 * pop))[0][1] / u
+        g.T(str(n), cx, cy + h / 2, s, col, 26 * pop, "c")
+    a, m = attempt if attempt else (None, None)
+    if a:
+        g.T(f"ATTEMPT {a} OF {m}" if m else f"ATTEMPT {a}", cx, 745, 1.2, white, 3, "c")
+    return img
+
+
+def _driver_chip(g, xr, driver, attempt, title_end):
+    """Header pill 'DRIVER <name> . 2/3' ending at grid x `xr` (name shortened so it never hits the title)."""
+    a, m = attempt if attempt else (None, None)
+    tail = f" . {a}/{m}" if a and m else (f" . {a}" if a else "")
+    name = display_name(driver, 18).upper() or "DRIVER"
+    s, th = 0.55, 2
+    while True:
+        text = f"DRIVER {name}{tail}"
+        w = _rich_w(text, s * g.u, g.th(th)) / g.u
+        x0 = xr - w - 34
+        if x0 >= title_end + 16 or len(name) <= 3:
+            break
+        name = name[:-2].rstrip() + "."
+    g.rrect(x0, 25, xr, 61, 18, (60, 34, 20), edge=CYAN, th=max(1, int(2 * g.u)))
+    _rich(g.img, text, (g.X(x0 + 17), g.Y(51)), s * g.u, TEXT, g.th(th))
+    return x0
+
+
+def _register_banner(g):
+    """Idle with the backend on: subtle banner on the map, bottom left."""
+    text = "Register at the kiosk to drive"
+    x0, y1 = MAP_BOX[0] + 14, MAP_BOX[3] - 14
+    w = g.tw(text, 0.6, 2) + 52
+    g.rrect(x0, y1 - 40, x0 + w, y1, 20, (40, 26, 16), edge=CYAN)
+    cv2.circle(g.img, g.P(x0 + 22, y1 - 20), max(2, int(6 * g.u)), CYAN, -1, AA)
+    g.T(text, x0 + 38, y1 - 12, 0.6, TEXT, 2)
+
+
+_END_LABEL = {"finish": "FINISH", "button": "ENDED"}
+
+
+def summary_columns(summary):
+    """[(attempt number, row or None = not played)] for the results popup: 1 .. max(max_attempts, played), max 6."""
+    rows = {r["attempt"]: r for r in summary.get("attempts") or []}
+    n = max([summary.get("max_attempts") or 0, 1] + list(rows))
+    return [(i, rows.get(i)) for i in range(1, min(n, 6) + 1)]
+
+
+def _score_col(score, available):
+    if score is None:
+        return DIM
+    f = score / available if available else score / 100.0
+    return GREEN if f >= 0.9 else (AMBER if f >= 0.5 else RED)
+
+
+def _num(v):
+    return "--" if v is None else f"{v:.0f}"
+
+
+SUMMARY_CLOSE_BTN = (0, 0, 0, 0)   # results popup CLOSE button (image px, like dashboard.GAME_BTN); 0 = not shown
+
+
+def draw_summary(img, summary):
+    """Kiosk results popup over any screen image (in place, also returned): dimmed screen, '<NAME> - RESULTS',
+    the BEST SCORE of all attempts big at the top, then one column per attempt (total, time, how it ended, each
+    score category kept/available with its detail; unplayed attempts 'not played'; the best one marked BEST) and
+    a CLOSE button (sets SUMMARY_CLOSE_BTN for monitor.py's click). summary: dict from
+    monitor.summary_from_command (None = nothing drawn)."""
+    global SUMMARY_CLOSE_BTN
+    if not summary:
+        return img
+    g = _Grid(img)
+    u = g.u
+    img[:] = (img.astype(np.float32) * 0.28).astype(np.uint8)
+    x0, y0, x1, y1 = 150, 40, 1450, 865
+    g.rrect(x0, y0, x1, y1, 22, CARD, edge=CARD_EDGE, th=max(1, int(2 * u)))
+    cx = GW / 2
+    name = display_name(summary.get("player_name"), 24).upper() or "DRIVER"
+    g.T(f"{name} - RESULTS", cx, 100, 1.2, TEXT, 4, "c")
+    rows = summary.get("attempts") or []
+    mx = summary.get("max_attempts")
+    sub = f"{len(rows)} of {mx} attempts played" if mx else f"{len(rows)} attempts played"
+    if summary.get("reason") == "done":
+        sub = "Finished early - " + sub
+    g.T(sub, cx, 134, 0.55, LABEL, 1, "c")
+
+    # ---- best score of all attempts, big at the top
+    b = next((r for r in rows if r["attempt"] == summary.get("best")), None)
+    g.label("BEST SCORE", cx - g.tw("BEST SCORE", 0.55, 1) / 2 - 10, 178, 0.55, LABEL, 1)
+    if b is None:
+        g.T("No score", cx, 238, 1.6, DIM, 4, "c")
+        g.T("the sensor is needed for points", cx, 270, 0.5, DIM, 1, "c")
+    else:
+        big, av = _num(b["score"]), (f" / {b['available']:.0f}" if b["available"] else "")
+        wb, wa = g.tw(big, 2.0, 6), g.tw(av, 1.0, 3)
+        bx = cx - (wb + wa) / 2
+        g.T(big, bx, 242, 2.0, CYAN, 6)
+        if av:
+            g.T(av, bx + wb, 242, 1.0, LABEL, 3)
+        g.T(f"attempt {b['attempt']}", cx, 274, 0.5, LABEL, 1, "c")
+
+    # ---- one column per attempt
+    cols = summary_columns(summary)
+    gap, left, right = 22, x0 + 36, x1 - 36
+    cw = (right - left - gap * (len(cols) - 1)) / len(cols)
+    small = cw < 280
+    top, bot = 305, 728
+    for i, (n, r) in enumerate(cols):
+        a0 = left + i * (cw + gap)
+        a1, mid = a0 + cw, a0 + cw / 2
+        best = r is not None and n == summary.get("best")
+        g.rrect(a0, top, a1, bot, 16, INSET, edge=CYAN if best else CARD_EDGE, th=max(1, int((3 if best else 1) * u)))
+        if best:
+            bw = g.tw("BEST", 0.5, 2) + 30
+            g.rrect(mid - bw / 2, top - 13, mid + bw / 2, top + 13, 13, CYAN)
+            g.T("BEST", mid, top + 6, 0.5, (40, 25, 10), 2, "c")
+        g.T(f"ATTEMPT {n}", mid, top + 42, 0.6, LABEL, 2, "c")
+        if r is None:
+            g.T("not played", mid, (top + bot) / 2, 0.7, DIM, 2, "c")
+            continue
+        total, av = _num(r["score"]), (f"/ {r['available']:.0f}" if r["available"] else "")
+        wt, wa = g.tw(total, 1.7, 5), (g.tw(av, 0.6, 2) + 10 if av else 0)
+        sx = mid - (wt + wa) / 2
+        g.T(total, sx, top + 102, 1.7, _score_col(r["score"], r["available"]), 5)
+        if av:
+            g.T(av, sx + wt + 10, top + 102, 0.6, LABEL, 2)
+        how = " . ".join(t for t in (display_name(r["clock"], 10),
+                                     _END_LABEL.get(r["end_reason"], display_name(r["end_reason"], 12).upper()))
+                         if t)
+        g.T(how, mid, top + 138, 0.52, TEXT, 1, "c")
+        cv2.line(img, g.P(a0 + 16, top + 160), g.P(a1 - 16, top + 160), CARD_EDGE, max(1, int(u)))
+        if not r["categories"]:
+            g.T("no details", mid, top + 220, 0.5, DIM, 1, "c")
+        sn, sv = (0.45, 0.5) if small else (0.52, 0.58)
+        for j, c in enumerate(r["categories"][:4]):
+            y = top + 192 + j * 58
+            g.T(display_name(c["name"], 14) or "?", a0 + 18, y, sn, LABEL, 1)
+            val = _num(c["kept"]) + (f"/{c['available']:.0f}" if c["available"] else "")
+            g.T(val, a1 - 18, y, sv, TEXT, 2, "r")
+            g.rrect(a0 + 18, y + 9, a1 - 18, y + 15, 3, CARD_EDGE)
+            if c["kept"] is not None and c["available"]:
+                g.bar(a0 + 18, a1 - 18, y + 9, y + 15, max(0.0, c["kept"] / c["available"]),
+                      _score_col(c["kept"], c["available"]))
+            if c["detail"]:
+                g.T(display_name(c["detail"], int(cw / 9)), a0 + 18, y + 32, 0.42, DIM, 1)
+
+    # ---- CLOSE button
+    bw2, by0, by1 = 280, 762, 830
+    g.rrect(cx - bw2 / 2, by0, cx + bw2 / 2, by1, 16, BLUE)
+    g.T("CLOSE", cx, by1 - 22, 0.85, TEXT, 2, "c")
+    SUMMARY_CLOSE_BTN = (int(g.X(cx - bw2 / 2)), int(g.Y(by0)), int(g.X(cx + bw2 / 2) - g.X(cx - bw2 / 2)),
+                         int(g.Y(by1) - g.Y(by0)))
+    g.T("space = next driver", x1 - 30, y1 - 18, 0.42, DIM, 1, "r")
+    return img
+
+
 def render_combined(kin, track=None, info=None, trail_px=(), frame_size=(1280, 720), size=None, events=None,
-                    game=None, now=None, popup=None, download_pressed=False, toast=None):
+                    game=None, now=None, popup=None, download_pressed=False, toast=None, countdown=None, go=False,
+                    driver=None, attempt=None, server=None, register_hint=False, starting=False, summary=None):
     """Map + dashboard in one image of `size` (default DASHBOARD_SIZE). events: EventDetector (None = no event
     data), game: GameTimer (None = no game yet), now: time.perf_counter(), popup: FINISH! card dict or None,
-    toast: (text, ok) message at the bottom (DOWNLOAD CSV result). Sets dashboard.GAME_BTN / DOWNLOAD_BTN."""
+    toast: (text, ok) message at the bottom (DOWNLOAD CSV result). Sets dashboard.GAME_BTN / DOWNLOAD_BTN.
+    Kiosk (all optional): countdown = seconds left (overlay), go = show GO!, driver / attempt = (n, max) for the
+    header chip and overlay, server = True / False backend dot (None = hidden), register_hint = idle banner,
+    starting = "Starting next attempt..." header chip, summary = results popup dict (draw_summary)."""
     now = time.perf_counter() if now is None else now
     W, H = tuple(size or C.DASHBOARD_SIZE)
     g_state = game.state(now) if game is not None else G.READY
@@ -586,7 +793,13 @@ def render_combined(kin, track=None, info=None, trail_px=(), frame_size=(1280, 7
     st = {G.READY: ("READY", DIM, None), G.ARMED: ("ARMED", BLUE, BLUE),
           G.RUNNING: ("LIVE", RED, RED if blink else (40, 40, 120)), G.OVERTIME: ("OVERTIME", RED, RED),
           G.FINISHED: ("FINISHED", GREEN, GREEN)}[g_state]
-    follow_switch(g, _pill(g, st[0], px - 16, st[1], st[2]) - 16, False)
+    fx0 = follow_switch(g, _pill(g, st[0], px - 16, st[1], st[2]) - 16, False)
+    if driver is not None:   # kiosk session: who is driving, which attempt
+        _driver_chip(g, fx0 - 16, driver, attempt, 95 + g.tw(C.UI_TITLE, 1.45, 4, FONT | cv2.FONT_ITALIC))
+    elif starting:           # kiosk START sent to the backend, waiting for the player's session
+        _pill(g, "Starting next attempt...", fx0 - 16, AMBER, AMBER if blink else (40, 90, 120))
+    if server is not None:   # kiosk backend: green connected, orange offline
+        cv2.circle(img, P(lx1 - 11, 43), max(2, int(5 * u)), GREEN if server else AMBER, -1, AA)
 
     # ---- map (rounded corners blended with the page)
     paste_map(g, MAP_BOX, lambda size: _map_card(kin, track, info, trail_px, frame_size, size, events, game, now,
@@ -700,14 +913,22 @@ def render_combined(kin, track=None, info=None, trail_px=(), frame_size=(1280, 7
     bx0, by0, bx1, by1 = BUTTON
     D.GAME_BTN = (int(g.X(bx0)), int(g.Y(by0)), int(g.X(bx1) - g.X(bx0)), int(g.Y(by1) - g.Y(by0)))
     D.RESET_BTN = (0, 0, 0, 0)   # RESET: key r only on this screen
+    if register_hint and countdown is None and not go:
+        _register_banner(g)
     if toast:
         D._draw_toast(img, toast)
+    if countdown is not None or go:
+        draw_countdown(img, countdown, go, driver, attempt)
+    elif summary is not None:
+        draw_summary(img, summary)
     return img
 
 
 def write_preview(path="combined_preview.png"):
-    """A fake game in progress (no camera / sensor), using track.json if there is one."""
+    """A fake game in progress (no camera / sensor), using track.json if there is one; also a kiosk countdown
+    frame next to it (<name>_countdown.png)."""
     from collections import deque
+    from os.path import splitext as _os_path_splitext
     from events import EventDetector
     from imu_state import ImuState
     from kinematics import Kinematics
@@ -746,6 +967,10 @@ def write_preview(path="combined_preview.png"):
     img = render_combined(kin, track, info, trail, tuple(track.frame_size or (1280, 720)), (1920, 1080), ev, game,
                           1000.0 + 23.1)
     cv2.imwrite(path, img)
+    root, ext = _os_path_splitext(path)   # kiosk countdown frame: "GET READY", 4 s left, attempt 2 of 3
+    cd = render_combined(kin, track, info, trail, tuple(track.frame_size or (1280, 720)), (1920, 1080), ev, game,
+                         1000.0 + 23.1, countdown=3.9, driver="Aisha K.", attempt=(2, 3), server=True)
+    cv2.imwrite(f"{root}_countdown{ext or '.png'}", cd)
     return img
 
 

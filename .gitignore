@@ -1,0 +1,3 @@
+# kiosk / backend: results waiting to be sent (see README "Kiosk / backend")
+logs/outbox.jsonl
+logs/outbox.jsonl.tmp
